@@ -1176,19 +1176,22 @@ const R=n=>n==null?"–":(n*8>=1e6?(n*8/1e6).toFixed(1)+" Mbps":(n*8/1e3).toFixe
 const T=s=>{if(s==null)return"–";s=Math.floor(s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return(h?h+":":"")+String(m).padStart(h?2:1,"0")+":"+String(x).padStart(2,"0")};
 const D=t=>{const d=new Date(t*1000);return d.toLocaleString(undefined,{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"})};
 const ST={held:["Not uploading",""],uploaded:["Uploaded","ok"],ready:["Queued","wait"],remuxing:["Remuxing","wait"],uploading:["Uploading","wait"],failed:["Failed","bad"],recording:["Recording","wait"]};
-let prev=null;const rates={};
+const samples={};
 const SW=c=>c.upload?"":`<span class="tag" title="Uploads disabled for this channel (via twrec set-upload or channels.txt)">Not uploading</span>`;
-function rate(key,val,now){const p=prev&&prev.k[key];if(p==null||val<p||now<=prev.now)return rates[key]??null;return rates[key]=(val-p)/(now-prev.now)}
+// Rate over a sliding window: streamlink writes a whole HLS segment (~2-6 s of video) at once,
+// so two consecutive 2 s polls often see no growth. Averaging over `win` seconds smooths that out.
+function rate(key,val,now,win=30,min=8){let a=samples[key];
+ if(!a||val<a[a.length-1][1])a=samples[key]=[];
+ a.push([now,val]);while(a.length>2&&now-a[1][0]>=win)a.shift();
+ const[t0,v0]=a[0],dt=now-t0;return dt>=min?(val-v0)/dt:null}
 async function tick(){
  let s;try{s=await(await fetch("api/state",{cache:"no-store"})).json()}catch(e){$("upd").textContent="Connection failed, retrying…";return}
- const k={},now=s.now;
+ const now=s.now;
  const recs=s.channels.filter(c=>c.recording),others=s.channels.filter(c=>!c.recording);
  let wsum=0,wany=false;
- recs.forEach(c=>{k["w:"+c.login]=c.bytes;const r=rate("w:"+c.login,c.bytes,now);c.rate=r;if(r!=null){wsum+=r;wany=true}});
- if(s.net){k.rx=s.net[0];k.tx=s.net[1]}
- const rx=s.net?rate("rx",s.net[0],now):null,tx=s.net?rate("tx",s.net[1],now):null;
- let ur=null;if(s.upload&&s.upload.total){const key="u:"+s.upload.file;k[key]=s.upload.sent;ur=rate(key,s.upload.sent,now)}
- prev={now,k};
+ recs.forEach(c=>{const r=rate("w:"+c.login,c.bytes,now);c.rate=r;if(r!=null){wsum+=r;wany=true}});
+ const rx=s.net?rate("rx",s.net[0],now,10,2):null,tx=s.net?rate("tx",s.net[1],now,10,2):null;
+ let ur=null;if(s.upload&&s.upload.total){ur=rate("u:"+s.upload.file,s.upload.sent,now,10,2)}
  $("run").innerHTML=s.running?`<span class="dot on"></span>Watching · IA upload ${s.upload_enabled?"on":"off"}`:`<span class="dot"></span>Watcher not running`;
  $("upd").textContent=s.running&&s.last_check_ago!=null?`Last check ${Math.round(s.last_check_ago)}s ago`:"";
  $("t-rec").textContent=`${recs.length} / ${s.channels.length}`;
