@@ -1,0 +1,23 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# twrec runtime
+config.toml
+channels.txt
+recordings/
+state.json
+.twrec.lock
+twrec.log
+uploaded.jsonl
+parts.json
+.parts.lock
+derive.json
+history.jsonl
