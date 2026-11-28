@@ -7,7 +7,7 @@ Watch Twitch channels, record them when they go live, and upload the recordings 
 - Live detection: batched Twitch GQL queries (approach taken from [biliup](https://github.com/biliup/biliup)), up to 30 channels per request
 - Recording: streamlink (with built-in Twitch ad filtering), optional segmenting
 - Upload: talks to the IA S3 API directly; failures retry with exponential backoff and resume after a restart
-- Dependencies: `streamlink`; optional `ffmpeg` (lossless remux to mp4 before upload)
+- Dependencies: `streamlink`; optional `ffmpeg` (lossless remux to mp4 after recording, also for channels with uploads off)
 
 ## Usage
 
@@ -89,8 +89,9 @@ ia upload <streamer>-<YYYY-MM-DD> <file.mp4> \
   --metadata="subject:VOD;livestream;<streamer>"
 ```
 
-- The date is the stream start time in the local time zone. A stream that runs past midnight still belongs to the day it started
+- The date is the stream start time in the `timezone` setting (e.g. `"Asia/Taipei"`; empty = system time zone). A stream that runs past midnight still belongs to the day it started
 - All files from the same streamer on the same day go into the same item
+- **Reconnects continue the same item**: a recording that starts within `reconnect_window` (default 30 minutes) of the channel's previous one ending reuses its item and date, so a restart after midnight is not counted as the next day. Tracked in `items.json`; `0` turns it off
 - File names: a single file is `<streamer>-<date>.mp4`; with segmenting, or from the second file in an item onward (e.g. a re-recording after a disconnect, or a second stream the same day), names get `-p1`, `-p2`…. Numbers are tracked in `parts.json`
 - Naming can be changed with templates in the `[ia]` section of `config.toml` (`identifier`, `filename`, `title`, `subject`)
 - Item metadata is only written on the first upload (when the item is created)

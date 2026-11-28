@@ -7,7 +7,7 @@ Twitch 直播監控錄製，錄完自動上傳 Internet Archive。純 CLI，單�
 - 開播檢測：Twitch GQL 批次查詢（做法取自 [biliup](https://github.com/biliup/biliup)），一次最多 30 個頻道
 - 錄製：streamlink（內建 Twitch 廣告過濾），可選擇分段
 - 上傳：直接打 IA S3 API；失敗會以指數退避重試，重啟後也會接續上傳
-- 依賴：`streamlink`；選用 `ffmpeg`（上傳前無損轉 mp4）
+- 依賴：`streamlink`；選用 `ffmpeg`（錄完後無損轉 mp4，沒開上傳的頻道也會轉）
 
 ## 使用
 
@@ -89,8 +89,9 @@ ia upload <直播主>-<YYYY-MM-DD> <檔案.mp4> \
   --metadata="subject:VOD;livestream;<直播主>"
 ```
 
-- 日期是開播時間換算成本地時區後的日期。跨過午夜的直播仍然歸在開播那一天
+- 日期是開播時間換算成 `timezone` 設定的時區（例如 `"Asia/Taipei"`，留空則用系統時區）後的日期。跨過午夜的直播仍然歸在開播那一天
 - 同一天、同一位直播主的所有檔案都放在同一個 item
+- **斷線重錄沿用同一個 item**：上一個錄影結束後 `reconnect_window`（預設 30 分鐘）內又開始錄，就沿用上一個的 item 和日期，所以就算重開台時已經過了午夜，也不會被算成隔天。記錄在 `items.json`；設成 `0` 可關閉
 - 檔名：只有一個檔案時是 `<直播主>-<日期>.mp4`；有分段，或同一個 item 有第二個檔案起（例如斷線重錄、同一天開第二場），檔名會加上 `-p1`、`-p2`…。編號記錄在 `parts.json`
 - 命名格式可以在 `config.toml` 的 `[ia]` 區段用模板修改（`identifier`、`filename`、`title`、`subject`）
 - item 的 metadata 只會在第一次上傳（建立 item）時寫入

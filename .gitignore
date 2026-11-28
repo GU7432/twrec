@@ -21,3 +21,4 @@ parts.json
 .parts.lock
 derive.json
 history.jsonl
+items.json

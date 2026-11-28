@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 
@@ -48,12 +49,15 @@ DEFAULT_CONFIG = """\
 # twrec config (relative paths are resolved against this file's directory)
 
 check_interval = 30          # how often to check who is live (seconds)
+timezone = ""                # IANA time zone for {date} and file names, e.g. "Asia/Taipei"; empty = system local time
 output_dir = "recordings"    # where recordings are stored
 channels_file = "channels.txt"
 quality = "best"             # streamlink quality, e.g. "best" / "1080p60,best"
 segment = ""                 # segment length, e.g. "2h", "90m"; empty = no segmenting
 segment_overlap = 15         # seconds consecutive segments overlap (next one starts early so nothing is lost)
-remux_mp4 = true             # losslessly remux to mp4 with ffmpeg before upload (requires ffmpeg)
+reconnect_window = "30m"     # a recording starting within this long after the channel's previous one ended joins the
+                             # same item and keeps its {date} (disconnects / restarts past midnight); 0 = off
+remux_mp4 = true             # losslessly remux finished recordings to mp4 with ffmpeg, uploaded or not (requires ffmpeg)
 streamlink_args = []         # extra streamlink arguments
 
 [twitch]
@@ -115,6 +119,12 @@ class Config:
         self.quality = d.get("quality", "best")
         self.segment = parse_duration(d.get("segment", ""))
         self.overlap = max(0, int(d.get("segment_overlap", 15)))
+        self.reconnect_window = parse_duration(d.get("reconnect_window", "30m"))
+        tz = str(d.get("timezone", "") or "").strip()
+        try:
+            self.tz = ZoneInfo(tz) if tz else None  # None = system local time
+        except (ZoneInfoNotFoundError, ValueError):
+            sys.exit(f"Unknown timezone: {tz!r} (use an IANA name such as Asia/Taipei)")
         self.remux_mp4 = bool(d.get("remux_mp4", True))
         self.streamlink_args = list(d.get("streamlink_args", []))
         self.auth_token = tw.get("auth_token", "") or None
@@ -137,6 +147,7 @@ class Config:
         self.state_file = self.base / "state.json"
         self.lock_file = self.base / ".twrec.lock"
         self.parts_file = self.base / "parts.json"
+        self.items_file = self.base / "items.json"
         self.history_file = self.base / "history.jsonl"
 
     def channels(self) -> list[str]:
@@ -322,7 +333,8 @@ def lock_path(job_path: Path) -> Path:
 
 # ───────────────────────── Naming ─────────────────────────
 # Each recorded segment has a <temp-name>.job.json sidecar that tracks its state:
-#   recording -> ready -> (remuxing/uploading) -> deleted after a successful upload;
+#   recording -> ready -> (remuxing ->) ready -> uploading -> deleted after a successful upload;
+#   remuxing also happens for channels/runs with uploads off, after which the job stays `ready`;
 #   on failure it becomes `failed` and a retry is scheduled.
 # Each sidecar has a .lock (flock) held by the process currently recording/uploading it;
 # if that process dies, the lock is released automatically.
@@ -337,7 +349,9 @@ def name_vars(job: dict) -> dict:
 
 
 def job_identifier(cfg: Config, job: dict) -> str:
-    return job.get("identifier") or re.sub(
+    # "item" is set when a recording continues the channel's previous item (see reconnect_window);
+    # "identifier" itself is only set by finalize_job, which marks the recording as finished
+    return job.get("identifier") or job.get("item") or re.sub(
         r"[^A-Za-z0-9._-]", "_", cfg.ia_identifier.format(**name_vars(job)))[:100]
 
 
@@ -381,15 +395,32 @@ def finalize_job(cfg: Config, job_path: Path, job: dict) -> None:
 
 
 # ───────────────────────── Recording ─────────────────────────
+# items.json: {login: {identifier, date, last}} - the item each channel last recorded into and when
+# it was last seen recording, so a recording shortly after a disconnect continues the same item.
+
+_items_lock = threading.Lock()
+
+
+def update_items(cfg: Config, fn=None) -> dict:
+    with _items_lock:
+        try:
+            items = json.loads(cfg.items_file.read_text("utf-8"))
+        except (OSError, ValueError):
+            items = {}
+        if fn:
+            fn(items)
+            write_json(cfg.items_file, items)
+        return items
+
 
 
 class Segment:
     """One streamlink process = one file."""
 
     def __init__(self, cfg: Config, login: str, stream: dict, token: str | None,
-                 duration: int):
+                 duration: int, item: dict | None = None):
         self.cfg, self.login = cfg, login
-        now = datetime.now().astimezone()
+        now = datetime.now().astimezone(cfg.tz)
         folder = cfg.output_dir / login
         folder.mkdir(parents=True, exist_ok=True)
         stem = f"rec_{login}_{now:%Y%m%d_%H%M%S_%f}"
@@ -401,7 +432,7 @@ class Segment:
             "status": "recording",
             "login": login,
             "name": stream["display_name"],
-            "date": f"{started.astimezone():%Y-%m-%d}",
+            "date": item["date"] if item else f"{started.astimezone(cfg.tz):%Y-%m-%d}",
             "stream_id": stream["id"],
             "stream_title": stream["title"],
             "game": stream.get("game", ""),
@@ -409,6 +440,8 @@ class Segment:
             "recorded_at": now.isoformat(),
             "attempts": 0,
         }
+        if item:
+            self.job["item"] = item["identifier"]
         write_json(self.job_path, self.job)
 
         cmd = [streamlink_bin(), "--stream-segment-threads", "3", "--retry-open", "3",
@@ -475,10 +508,28 @@ class Session(threading.Thread):
         self.finishers: list[threading.Thread] = []
         self.ok = False
         self.started = time.time()
+        self.item: dict | None = None  # {identifier, date} shared by every file of this session
+        prev = update_items(self.cfg).get(login)
+        if prev and self.cfg.reconnect_window and time.time() - prev.get("last", 0) <= self.cfg.reconnect_window:
+            self.item = {"identifier": prev["identifier"], "date": prev["date"]}
+            log.info("[%s] Previous recording ended %s ago; continuing item %s", login,
+                     hms(time.time() - prev["last"]), prev["identifier"])
+
+    def _touch(self) -> None:
+        """Record that this channel is still recording into self.item (for reconnect_window)."""
+        if self.item:
+            item = {**self.item, "last": time.time()}
+            try:
+                update_items(self.cfg, lambda d: d.__setitem__(self.login, item))
+            except OSError as e:
+                log.warning("Failed to write items.json: %s", e)
 
     def _new_segment(self, stream: dict) -> Segment:
         dur = self.cfg.segment + self.cfg.overlap if self.cfg.segment else 0
-        seg = Segment(self.cfg, self.login, stream, self.w.twitch.auth_token, dur)
+        seg = Segment(self.cfg, self.login, stream, self.w.twitch.auth_token, dur, self.item)
+        if self.item is None:
+            self.item = {"identifier": job_identifier(self.cfg, seg.job), "date": seg.job["date"]}
+        self._touch()
         self.active.append(seg)
         self.current = seg
         return seg
@@ -491,6 +542,7 @@ class Session(threading.Thread):
         finally:
             if seg in self.active:
                 self.active.remove(seg)
+            self._touch()
 
     def run(self) -> None:
         try:
@@ -506,8 +558,12 @@ class Session(threading.Thread):
         seg = self._new_segment(stream)
         while True:
             deadline = seg.started + self.cfg.segment if self.cfg.segment else float("inf")
+            touched = time.time()
             while seg.running() and not self.stop_ev.is_set() and time.time() < deadline:
                 self.stop_ev.wait(1)
+                if time.time() - touched >= 60:  # so a crash mid-recording still counts as recent
+                    self._touch()
+                    touched = time.time()
             if self.stop_ev.is_set() or not seg.running():
                 break  # stopped, or stream ended/disconnected (the watcher re-checks and resumes recording)
             # Segment time is up: make sure the stream is still live, then start the next segment;
@@ -733,7 +789,7 @@ def remux(src: Path) -> Path:
         capture_output=True, text=True,
     )
     if r.returncode != 0 or not tmp.exists() or tmp.stat().st_size == 0:
-        log.warning("mp4 remux failed, uploading the original .ts instead: %s", r.stderr.strip()[-300:])
+        log.warning("mp4 remux of %s failed, keeping the original .ts: %s", src.name, r.stderr.strip()[-300:])
         tmp.unlink(missing_ok=True)
         return src
     tmp.replace(dst)
@@ -751,6 +807,55 @@ def list_jobs(cfg: Config) -> list[tuple[Path, dict]]:
     return out
 
 
+def needs_remux(cfg: Config, job: dict) -> bool:
+    f = job.get("file", "")
+    # remux_skipped: remux already failed (or ffmpeg was missing) for this file; don't retry in a loop
+    return cfg.remux_mp4 and f.endswith(".ts") and job.get("remux_skipped") != f
+
+
+def prepare_job(cfg: Config, path: Path, job: dict) -> Path | None:
+    """With the job's lock held: finalize a leftover interrupted recording and remux it to mp4 if
+    enabled. Returns the media file, or None if the job was removed."""
+    media = path.parent / job["file"]
+    if not media.exists():
+        log.error("Job %s: file %s is missing, removing job", path.name, media.name)
+        path.unlink()
+        return None
+    if "identifier" not in job:  # left over from a recording interrupted mid-way
+        if media.stat().st_size < 64 * 1024:
+            media.unlink()
+            path.unlink()
+            return None
+        finalize_job(cfg, path, job)
+        media = path.parent / job["file"]
+    if needs_remux(cfg, job):
+        status = job.get("status")
+        job["status"] = "remuxing"
+        write_json(path, job)
+        media = remux(media)
+        job["file"] = media.name
+        if media.suffix == ".ts":
+            job["remux_skipped"] = media.name
+        job["status"] = status
+        write_json(path, job)
+    return media
+
+
+def remux_only(cfg: Config, path: Path) -> bool:
+    """Remux a finished recording without uploading it (uploads off). Returns True if anything was done."""
+    lock = try_lock(lock_path(path))
+    if lock is None:
+        return False  # still recording, or another process is handling it
+    try:
+        job = json.loads(path.read_text("utf-8"))
+        if "identifier" in job and not needs_remux(cfg, job):
+            return False
+        prepare_job(cfg, path, job)
+        return True
+    finally:
+        unlock(lock)
+
+
 def process_job(cfg: Config, path: Path, progress) -> bool:
     """Process a single job. Returns True if anything was attempted (success or failure)."""
     lock = try_lock(lock_path(path))
@@ -760,23 +865,9 @@ def process_job(cfg: Config, path: Path, progress) -> bool:
         job = json.loads(path.read_text("utf-8"))
         if job.get("status") == "failed" and time.time() < job.get("next_try", 0):
             return False
-        media = path.parent / job["file"]
-        if not media.exists():
-            log.error("Job %s: file %s is missing, removing job", path.name, media.name)
-            path.unlink()
+        media = prepare_job(cfg, path, job)
+        if media is None:
             return True
-        if "identifier" not in job:  # left over from a recording interrupted mid-way
-            if media.stat().st_size < 64 * 1024:
-                media.unlink()
-                path.unlink()
-                return True
-            finalize_job(cfg, path, job)
-            media = path.parent / job["file"]
-        if cfg.remux_mp4 and media.suffix == ".ts":
-            job["status"] = "remuxing"
-            write_json(path, job)
-            media = remux(media)
-            job["file"] = media.name
         st = media.stat()
         if job.get("md5_of") != [media.name, st.st_size, st.st_mtime_ns]:
             job["md5"] = file_md5(media)
@@ -872,7 +963,8 @@ class Watcher:
                 self.recs[login] = rec
                 rec.start()
 
-    def uploader(self) -> None:
+    def worker(self) -> None:
+        """Remuxes finished recordings and, where uploads are on, uploads them."""
         def progress(sent, total):
             if self.upload_state is not None:
                 self.upload_state.update(sent=sent, total=total)
@@ -885,8 +977,15 @@ class Watcher:
                     break
                 if job.get("status") == "recording" and job.get("login") in self.recs:
                     continue
-                if not upload_opts.get(job.get("login"), True):
-                    continue  # uploads disabled for this channel: keep files locally; they upload once re-enabled
+                if not (self.upload and upload_opts.get(job.get("login"), True)):
+                    # uploads off (for this channel or this run): only remux and keep the file locally;
+                    # it uploads once uploads are re-enabled
+                    if self.cfg.remux_mp4:
+                        try:
+                            did |= remux_only(self.cfg, path)
+                        except Exception:
+                            log.exception("Error while remuxing job %s", path.name)
+                    continue
                 self.upload_state = {"file": job.get("file"), "sent": 0, "total": 0,
                                      "identifier": job.get("identifier")}
                 try:
@@ -895,14 +994,15 @@ class Watcher:
                     log.exception("Error while processing job %s", path.name)
                 finally:
                     self.upload_state = None
-            try:
-                maybe_derive(self.cfg)
-            except Exception:
-                log.exception("Error while checking the derive queue")
-            try:
-                maybe_verify(self.cfg)
-            except Exception:
-                log.exception("Error while checking the verify queue")
+            if self.upload:
+                try:
+                    maybe_derive(self.cfg)
+                except Exception:
+                    log.exception("Error while checking the derive queue")
+                try:
+                    maybe_verify(self.cfg)
+                except Exception:
+                    log.exception("Error while checking the verify queue")
             if not did:
                 self.stop_ev.wait(20)
 
@@ -948,8 +1048,8 @@ class Watcher:
                else "no segmenting")
         log.info("Watching %d channels (checking every %ds, %s), IA upload: %s",
                  len(cfg.channels()), cfg.check_interval, seg, "on" if self.upload else "off")
-        if self.upload:
-            threading.Thread(target=self.uploader, daemon=True, name="uploader").start()
+        if self.upload or cfg.remux_mp4:
+            threading.Thread(target=self.worker, daemon=True, name="worker").start()
         try:
             while not self.stop_ev.is_set():
                 if self.wake_ev.is_set() or time.time() - self.last_check >= cfg.check_interval:
