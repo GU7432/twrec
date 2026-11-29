@@ -27,6 +27,8 @@ uv run twrec ls | add | rm    # 管理頻道，執行中的 run 會在下次檢�
 uv run twrec check [頻道…]    # 單次檢查是否開播
 uv run twrec upload [--retry] # 只上傳佇列中的檔案（搭配 run --no-upload）
 uv run twrec set-upload on|off 頻道…  # 個別頻道的上傳開關，見下方
+uv run twrec files [頻道…]    # 列出本機所有錄製檔與狀態，見下方
+uv run twrec delete 頻道 日期|檔名…  # 刪除本機錄製檔，見下方
 ```
 
 想常駐的話，用 tmux 或 systemd user service 執行 `uv run --project /path/to/twitch-recoder twrec -c /path/to/config.toml run` 即可。
@@ -54,6 +56,75 @@ other no-upload   # 只錄不上傳
 - 執行中的 run 會立即套用；正在上傳的那個檔案會傳完，之後的檔案才留在本機
 - `twrec upload` 也會跳過這些頻道；`twrec status` 與狀態網頁會把它們的檔案顯示為「Not uploading」
 - 狀態網頁只顯示開關狀態，要切換請用 CLI 或改 `channels.txt`
+
+## 之後再上傳沒上傳的檔案
+
+沒上傳的錄製檔不會被丟掉，之後隨時可以補傳。每個檔案旁邊的 `*.job.json` 會一直保留，直到 IA 上傳成功才刪除；只要它還在，檔案就還在上傳佇列裡。
+
+依當初關閉上傳的方式：
+
+| 當初怎麼關的 | 之後怎麼上傳 |
+| --- | --- |
+| 個別頻道（`set-upload off`、`add --no-upload` 或 `channels.txt` 的 `no-upload`） | 先 `uv run twrec set-upload on <頻道>`，再執行 `uv run twrec upload`；或讓 `run`（不加 `--no-upload`）自動接手 |
+| 整體關閉（`run --no-upload`） | 執行 `uv run twrec upload`，或拿掉 `--no-upload` 重新啟動 `run` |
+
+```sh
+uv run twrec set-upload on somechannel   # 只有個別頻道關閉時才需要這步
+uv run twrec upload                      # 處理完整個佇列後結束
+uv run twrec status                      # 確認進度
+```
+
+- **個別頻道一定要先開回來**：頻道還標著 `no-upload` 時，`twrec upload` 會跳過它
+- `config.toml` 要先填好 IA 金鑰，否則 `twrec upload` 會直接結束
+- item 與日期在錄完時就決定好並寫進 `*.job.json`，所以晚幾天才上傳，檔案還是會進原本日期的 item
+- 不要刪除或搬走 `*.job.json`，也不要幫媒體檔改名；少了它，twrec 就不知道這個檔案要上傳，只能自己用 `ia upload` 手動傳
+
+## 列出與刪除本機錄製檔
+
+`twrec files` 列出 `recordings/` 裡所有錄製檔，依頻道、日期分組，並顯示大小、狀態與所屬 item：
+
+```sh
+uv run twrec files                          # 全部
+uv run twrec files somechannel              # 只看某個頻道
+uv run twrec files --date 2026-11-28        # 只看某一天
+uv run twrec files --date 2026-11-01..2026-11-15   # 某段日期（任一端可留空，如 2026-11-20..）
+```
+
+```text
+somechannel
+  2026-11-27  somechannel-2026-11-27-p1.mp4    3.2 GiB  queued  → somechannel-2026-11-27
+  2026-11-27  somechannel-2026-11-27-p2.mp4    1.1 GiB  failed  → somechannel-2026-11-27
+  2026-11-28  somechannel-2026-11-28.mp4       2.8 GiB  uploaded, auto-delete in 70.5 h  → somechannel-2026-11-28
+```
+
+| 狀態 | 意思 |
+| --- | --- |
+| `recording` | 錄製中 |
+| `remuxing` / `uploading` | 正在轉 mp4／正在上傳 |
+| `queued` | 等待上傳 |
+| `failed` | 上傳失敗，稍後自動重試 |
+| `held` | 該頻道關閉上傳，留在本機 |
+| `uploaded, verifying` | 已上傳，等 IA 列出檔案以比對 MD5 |
+| `uploaded, auto-delete in N h` | 已上傳並驗證，N 小時後自動刪除本機檔 |
+| `local only` | 不在任何佇列裡（例如 `delete_after_upload = false` 時已上傳完成的檔案） |
+| `missing` | 有 `*.job.json` 但媒體檔不見了 |
+
+`twrec delete` 刪除某個頻道的某一天、某段日期或指定檔案。刪除前會先列出要刪的檔案並詢問確認：
+
+```sh
+uv run twrec delete somechannel 2026-11-28                  # 某一天的所有檔案
+uv run twrec delete somechannel 2026-11-01..2026-11-15      # 某段日期
+uv run twrec delete somechannel ..2026-10-31                # 某天（含）以前的全部
+uv run twrec delete somechannel somechannel-2026-11-27-p2   # 指定檔案（可省略副檔名，可一次給多個）
+uv run twrec delete somechannel 2026-11-28 -n               # 只預覽要刪哪些，不真的刪
+uv run twrec delete somechannel 2026-11-28 -y               # 不詢問直接刪
+```
+
+- **只刪本機檔案，不會動到 IA 上已上傳的內容**
+- 連同 `*.job.json` 一起刪除，所以尚未上傳的檔案刪了就不會再上傳；這種情況刪除前會另外警告
+- 正在錄製、轉檔或上傳的檔案會被略過，不會刪
+- 日期是 item 的日期（直播開始那天），和 `twrec files` 顯示的一致
+- 刪除不會重新編號：之後同一個 item 的新檔案會接續原本的 `-pN` 編號
 
 ## 狀態網頁
 

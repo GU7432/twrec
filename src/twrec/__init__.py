@@ -847,6 +847,8 @@ def remux_only(cfg: Config, path: Path) -> bool:
     if lock is None:
         return False  # still recording, or another process is handling it
     try:
+        if not path.exists():
+            return False  # deleted (`twrec delete`) after it was listed
         job = json.loads(path.read_text("utf-8"))
         if "identifier" in job and not needs_remux(cfg, job):
             return False
@@ -862,6 +864,8 @@ def process_job(cfg: Config, path: Path, progress) -> bool:
     if lock is None:
         return False  # still recording, or another process is uploading it
     try:
+        if not path.exists():
+            return False  # deleted (`twrec delete`) after it was listed
         job = json.loads(path.read_text("utf-8"))
         if job.get("status") == "failed" and time.time() < job.get("next_try", 0):
             return False
@@ -1398,6 +1402,137 @@ def cmd_ls(args) -> None:
         print(c if up else f"{c}  (no upload)")
 
 
+MEDIA_SUFFIXES = (".ts", ".mp4", ".mkv", ".flv")
+DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def local_files(cfg: Config) -> list[dict]:
+    """Every recording on disk (plus jobs whose file is missing), with its state, sorted by
+    channel, date and name. Each entry: login, path, job_path, job, date, identifier, size, status."""
+    opts = read_channel_opts(cfg.channels_file)
+    verify = {Path(k).resolve(): e for k, e in _verify_queue(cfg).items()} if cfg.base.exists() else {}
+    jobs = {(p.parent / j.get("file", "")).resolve(): (p, j) for p, j in list_jobs(cfg)}
+    media = {f.resolve() for f in cfg.output_dir.glob("*/*")
+             if f.suffix in MEDIA_SUFFIXES and not f.name.endswith(".part.mp4") and f.is_file()}
+    out = []
+    for f in sorted(media | set(jobs)):
+        job_path, job = jobs.get(f, (None, None))
+        v = verify.get(f)
+        info = job or (v or {}).get("job") or {}
+        exists = f.exists()
+        st = f.stat() if exists else None
+        login = info.get("login") or f.parent.name
+        if job:
+            status = job.get("status", "?")
+            if not exists:
+                status = "missing"
+            elif status in ("ready", "failed") and not opts.get(login, True):
+                status = "held"  # uploads off for this channel
+            elif status == "ready":
+                status = "queued"
+        elif v:
+            if v.get("verified") and cfg.ia_delete:
+                hrs = max(0, (v["uploaded"] + cfg.ia_keep_hours * 3600 - time.time()) / 3600)
+                status = f"uploaded, auto-delete in {hrs:.1f} h"
+            else:
+                status = "uploaded, verifying"
+        else:
+            status = "local only"  # not tracked: uploaded and verified with delete_after_upload off, or copied in
+        m = DATE_RE.search(f.name)
+        date = info.get("date") or (m.group(0) if m else
+                                    datetime.fromtimestamp(st.st_mtime, cfg.tz).strftime("%Y-%m-%d") if st else "?")
+        out.append({"login": login, "path": f, "job_path": job_path, "job": job, "date": date,
+                    "identifier": info.get("identifier") or (v or {}).get("identifier") or "",
+                    "size": st.st_size if st else 0, "status": status})
+    out.sort(key=lambda e: (e["login"], e["date"], e["path"].name))
+    return out
+
+
+def match_target(entry: dict, target: str) -> bool:
+    """TARGET is a date (YYYY-MM-DD), a date range (FROM..TO, either end may be empty), or a file name (with or without extension)."""
+    if ".." in target:
+        lo, _, hi = target.partition("..")
+        if all(not x or DATE_RE.fullmatch(x) for x in (lo, hi)):
+            return (not lo or entry["date"] >= lo) and (not hi or entry["date"] <= hi)
+    if DATE_RE.fullmatch(target):
+        return entry["date"] == target
+    return target in (entry["path"].name, entry["path"].stem)
+
+
+def print_files(entries: list[dict]) -> None:
+    login = None
+    for e in entries:
+        if e["login"] != login:
+            login = e["login"]
+            print(f"{login}")
+        ident = f"  → {e['identifier']}" if e["identifier"] else ""
+        print(f"  {e['date']}  {e['path'].name:<36} {human(e['size']):>10}  {e['status']}{ident}")
+
+
+def cmd_files(args) -> None:
+    cfg = Config(Path(args.config))
+    logins = {l for c in args.channels if (l := parse_login(c))}
+    entries = [e for e in local_files(cfg) if (not logins or e["login"] in logins)
+               and (not args.date or match_target(e, args.date))]
+    if not entries:
+        print("No recordings on disk" + (" matching that" if logins or args.date else ""))
+        return
+    print_files(entries)
+    print(f"\n{len(entries)} file(s), {human(sum(e['size'] for e in entries))}")
+
+
+def delete_entry(e: dict) -> str | None:
+    """Delete one recording and its job. Returns an error message if it is busy."""
+    lock = None
+    if e["job_path"]:
+        lock = try_lock(lock_path(e["job_path"]))
+        if lock is None:
+            return "busy (recording, remuxing or uploading right now)"
+    try:
+        e["path"].unlink(missing_ok=True)
+        if e["job_path"]:
+            e["job_path"].unlink(missing_ok=True)
+            lock_path(e["job_path"]).unlink(missing_ok=True)
+        return None
+    finally:
+        unlock(lock)
+
+
+def cmd_delete(args) -> None:
+    cfg = Config(Path(args.config))
+    login = parse_login(args.channel)
+    entries = [e for e in local_files(cfg) if e["login"] == login
+               and any(match_target(e, t) for t in args.targets)]
+    if not entries:
+        sys.exit(f"Nothing matches for {login}: {' '.join(args.targets)} (see `twrec files {login}`)")
+    print_files(entries)
+    print(f"\n{len(entries)} file(s), {human(sum(e['size'] for e in entries))} — local files only; IA is not touched")
+    not_on_ia = [e for e in entries if e["job"] and e["status"] != "missing"]
+    if not_on_ia:
+        print(f"Warning: {len(not_on_ia)} of them are not uploaded to IA yet and will be lost")
+    if args.dry_run:
+        return
+    if not args.yes:
+        try:
+            if input("Delete these? [y/N] ").strip().lower() not in ("y", "yes"):
+                print("Cancelled")
+                return
+        except EOFError:
+            print("Cancelled (use -y to skip the prompt)")
+            return
+    deleted = 0
+    for e in entries:
+        err = delete_entry(e)
+        if err:
+            print(f"  skipped {e['path'].name}: {err}")
+        else:
+            deleted += 1
+    gone = {str(e["path"]) for e in entries if not e["path"].exists()}
+    if gone and cfg.base.exists():  # drop verify entries of deleted uploaded files
+        _verify_queue(cfg, lambda q: [q.pop(k) for k in list(q) if str(Path(k).resolve()) in gone])
+    print(f"Deleted {deleted} file(s)")
+
+
 def cmd_set_upload(args) -> None:
     cfg = Config(Path(args.config))
     opts = read_channel_opts(cfg.channels_file)
@@ -1535,6 +1670,17 @@ def main() -> None:
     d.add_argument("channels", nargs="+")
     d.set_defaults(fn=cmd_rm)
     sub.add_parser("ls", help="list channels").set_defaults(fn=cmd_ls)
+    f = sub.add_parser("files", help="list recordings on disk with their upload state")
+    f.add_argument("channels", nargs="*")
+    f.add_argument("--date", metavar="DATE", help="only this date (YYYY-MM-DD) or range (FROM..TO)")
+    f.set_defaults(fn=cmd_files)
+    x = sub.add_parser("delete", help="delete local recordings: delete CHANNEL DATE|FROM..TO|FILE...")
+    x.add_argument("channel")
+    x.add_argument("targets", nargs="+", metavar="TARGET",
+                   help="date YYYY-MM-DD, range FROM..TO (either end may be empty), or file name")
+    x.add_argument("-n", "--dry-run", action="store_true", help="only show what would be deleted")
+    x.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
+    x.set_defaults(fn=cmd_delete)
     c = sub.add_parser("check", help="check who is live now (no recording)")
     c.add_argument("channels", nargs="*")
     c.set_defaults(fn=cmd_check)

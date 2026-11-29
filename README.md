@@ -27,6 +27,8 @@ uv run twrec ls | add | rm    # manage channels; a running `run` picks changes u
 uv run twrec check [channel…] # one-off live check
 uv run twrec upload [--retry] # only process the upload queue (pairs with run --no-upload)
 uv run twrec set-upload on|off <channel>…  # per-channel upload switch, see below
+uv run twrec files [channel…] # list every recording on disk with its state, see below
+uv run twrec delete <channel> <date|file>…  # delete local recordings, see below
 ```
 
 To keep it running, use tmux or a systemd user service running `uv run --project /path/to/twitch-recoder twrec -c /path/to/config.toml run`.
@@ -54,6 +56,75 @@ other no-upload   # recorded, not uploaded
 - A running `run` applies the change immediately. A file already uploading finishes; later files are kept on disk
 - `twrec upload` skips these channels too. `twrec status` and the status page show their files as "Not uploading"
 - The status page only shows the switch state; changes are made through the CLI or `channels.txt`
+
+## Uploading skipped recordings later
+
+Recordings that were not uploaded are never thrown away, and you can upload them at any time. The `*.job.json` next to each file stays until the IA upload succeeds; as long as it exists, the file is still in the upload queue.
+
+Depending on how uploading was turned off:
+
+| How it was turned off | How to upload later |
+| --- | --- |
+| Per channel (`set-upload off`, `add --no-upload`, or `no-upload` in `channels.txt`) | First `uv run twrec set-upload on <channel>`, then run `uv run twrec upload`; or let `run` (without `--no-upload`) pick them up |
+| Globally (`run --no-upload`) | Run `uv run twrec upload`, or restart `run` without `--no-upload` |
+
+```sh
+uv run twrec set-upload on somechannel   # only needed if the channel itself has uploading off
+uv run twrec upload                      # processes the whole queue, then exits
+uv run twrec status                      # check progress
+```
+
+- **Turn the channel back on first**: while a channel is marked `no-upload`, `twrec upload` skips it
+- IA keys must be filled in `config.toml`, otherwise `twrec upload` exits immediately
+- The item and date are decided when recording finishes and stored in `*.job.json`, so a file uploaded days later still goes into the item for its original date
+- Don't delete or move `*.job.json`, and don't rename the media file; without it twrec doesn't know the file needs uploading, and you'd have to upload it by hand with `ia upload`
+
+## Listing and deleting local recordings
+
+`twrec files` lists every recording in `recordings/`, grouped by channel and date, with its size, state and item:
+
+```sh
+uv run twrec files                          # everything
+uv run twrec files somechannel              # one channel
+uv run twrec files --date 2026-11-28        # one day
+uv run twrec files --date 2026-11-01..2026-11-15   # a date range (either end may be empty, e.g. 2026-11-20..)
+```
+
+```text
+somechannel
+  2026-11-27  somechannel-2026-11-27-p1.mp4    3.2 GiB  queued  → somechannel-2026-11-27
+  2026-11-27  somechannel-2026-11-27-p2.mp4    1.1 GiB  failed  → somechannel-2026-11-27
+  2026-11-28  somechannel-2026-11-28.mp4       2.8 GiB  uploaded, auto-delete in 70.5 h  → somechannel-2026-11-28
+```
+
+| State | Meaning |
+| --- | --- |
+| `recording` | being recorded |
+| `remuxing` / `uploading` | being remuxed to mp4 / being uploaded |
+| `queued` | waiting to upload |
+| `failed` | upload failed, will retry automatically |
+| `held` | uploading is off for this channel; kept locally |
+| `uploaded, verifying` | uploaded, waiting for IA to list it so the MD5 can be checked |
+| `uploaded, auto-delete in N h` | uploaded and verified; the local copy is deleted in N hours |
+| `local only` | not in any queue (e.g. already uploaded with `delete_after_upload = false`) |
+| `missing` | a `*.job.json` exists but its media file is gone |
+
+`twrec delete` deletes one channel's recordings for a day, a date range, or specific files. It lists what will be deleted and asks for confirmation first:
+
+```sh
+uv run twrec delete somechannel 2026-11-28                  # every file from that day
+uv run twrec delete somechannel 2026-11-01..2026-11-15      # a date range
+uv run twrec delete somechannel ..2026-10-31                # everything up to and including that day
+uv run twrec delete somechannel somechannel-2026-11-27-p2   # specific files (extension optional, several allowed)
+uv run twrec delete somechannel 2026-11-28 -n               # preview only, delete nothing
+uv run twrec delete somechannel 2026-11-28 -y               # delete without asking
+```
+
+- **Only local files are deleted; nothing already uploaded to IA is touched**
+- The `*.job.json` is deleted too, so a file that was not uploaded yet will never be uploaded; you get an extra warning in that case
+- Files being recorded, remuxed or uploaded right now are skipped
+- The date is the item's date (the day the stream started), the same one `twrec files` shows
+- Nothing is renumbered: later files in the same item continue the existing `-pN` numbering
 
 ## Status page
 
