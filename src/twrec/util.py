@@ -42,7 +42,8 @@ def fsize(p: str | Path) -> int:
 
 
 def try_lock(path: Path, block: bool = False):
-    """flock the file; return the fd on success, else None. Released automatically when the process exits."""
+    """flock the file; return the fd on success, else None. Released automatically when the process exits,
+    and any child process that was given the fd (pass_fds)."""
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | (0 if block else fcntl.LOCK_NB))

@@ -1,6 +1,8 @@
 """Recording sessions, run against a fake streamlink process."""
 
 import os
+import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -8,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import twrec.ia
 import twrec.jobs
 import twrec.recorder
 import twrec.util
@@ -154,3 +157,56 @@ def test_job_that_cannot_be_written_leaves_nothing_behind(make_cfg, make_session
     assert done == [session] and not session.ok
     assert list((cfg.output_dir / "foo").iterdir()) == []
     assert len(os.listdir("/proc/self/fd")) == fds
+
+
+# ───────────── twrec dies while recording ─────────────
+
+# Starts a recording, prints streamlink's pid and waits to be killed
+RECORDER = """
+import sys, time
+from pathlib import Path
+import twrec.recorder
+from twrec.config import Config
+
+twrec.recorder.streamlink_bin = lambda: sys.argv[2]
+seg = twrec.recorder.Segment(Config(Path(sys.argv[1])), "foo", {stream!r}, None, 0)
+print(seg.proc.pid, flush=True)
+time.sleep(60)
+"""
+
+
+def test_recording_is_left_alone_while_its_streamlink_outlives_twrec(make_cfg, tmp_path):
+    cfg = make_cfg()
+    script = tmp_path / "streamlink"
+    script.write_text(FAKE_STREAMLINK)
+    script.chmod(0o755)
+    twrec_proc = subprocess.Popen([sys.executable, "-c", RECORDER.format(stream=STREAM), str(cfg.path), str(script)],
+                                  stdout=subprocess.PIPE, text=True)
+    streamlink = None
+    try:
+        streamlink = int(twrec_proc.stdout.readline())
+        ((path, job),) = twrec.jobs.list_jobs(cfg)
+        media = path.parent / job["file"]
+        wait_for_data(media)
+        twrec_proc.kill()
+        twrec_proc.wait()
+
+        before = path.read_bytes()
+        assert not twrec.jobs.remux_only(cfg, path)
+        assert not twrec.ia.process_job(cfg, path, lambda *a: None, retry=True)
+        (entry,) = twrec.jobs.local_files(cfg)
+        assert "busy" in twrec.jobs.delete_entry(entry)
+        assert media.exists() and path.read_bytes() == before
+    finally:
+        twrec_proc.kill()
+        twrec_proc.wait()
+        twrec_proc.stdout.close()
+        if streamlink:
+            os.kill(streamlink, signal.SIGKILL)
+
+    deadline = time.monotonic() + 10
+    while not twrec.jobs.remux_only(cfg, path):  # once streamlink is gone, the recording is picked up
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    assert load(path)["status"] == "ready"
+    assert media_names(path.parent) == ["foo-2026-01-02.ts"]

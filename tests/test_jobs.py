@@ -1,13 +1,16 @@
 """Finalizing (naming) and remuxing, including recovery after an interruption at any point."""
 
+import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import twrec.jobs
+import twrec.util
 from conftest import MEDIA, load, media_names
 
 
@@ -35,10 +38,11 @@ def crash_before(monkeypatch, n: int):
 @pytest.fixture
 def ffmpeg(monkeypatch):
     """Fake ffmpeg that copies its input."""
-    state = SimpleNamespace(ok=True, calls=0)
+    state = SimpleNamespace(ok=True, calls=0, kwargs={})
 
     def run(cmd, **kwargs):
         state.calls += 1
+        state.kwargs = kwargs
         if state.ok:
             Path(cmd[-1]).write_bytes(Path(cmd[cmd.index("-i") + 1]).read_bytes())
         return SimpleNamespace(returncode=0 if state.ok else 1, stderr="")
@@ -284,6 +288,44 @@ def test_failed_remux_keeps_the_ts_and_is_not_repeated(make_cfg, make_job, ffmpe
     assert load(path)["status"] == "ready"
     assert not twrec.jobs.remux_only(cfg, path)
     assert ffmpeg.calls == 1
+
+
+def test_ffmpeg_inherits_the_job_lock(make_cfg, make_job, ffmpeg, monkeypatch):
+    cfg = make_cfg("remux_mp4 = true")
+    path = make_job(cfg)
+    fds = []
+    real = twrec.jobs.try_lock
+
+    def try_lock(p, block=False):
+        fd = real(p, block)
+        if p == twrec.jobs.lock_path(path):
+            fds.append(fd)
+        return fd
+
+    monkeypatch.setattr(twrec.jobs, "try_lock", try_lock)
+    assert twrec.jobs.remux_only(cfg, path)
+    assert ffmpeg.kwargs["pass_fds"] == tuple(fds)
+
+
+# ───────────── processes that outlive twrec ─────────────
+
+
+def test_job_stays_locked_while_a_child_process_still_uses_it(make_cfg, make_job, ffmpeg):
+    cfg = make_cfg("remux_mp4 = true")
+    path = make_job(cfg)
+    lock = twrec.util.try_lock(twrec.jobs.lock_path(path))
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], pass_fds=(lock,))
+    try:
+        os.close(lock)  # as when twrec dies
+        assert not twrec.jobs.remux_only(cfg, path)
+        (entry,) = twrec.jobs.local_files(cfg)
+        assert "busy" in twrec.jobs.delete_entry(entry)
+        assert media_names(path.parent) == ["rec_1.ts"]
+    finally:
+        child.kill()
+        child.wait()
+    assert twrec.jobs.remux_only(cfg, path)
+    assert media_names(path.parent) == ["foo-2026-01-02.mp4"]
 
 
 def test_job_without_media_is_removed(make_cfg, make_job):

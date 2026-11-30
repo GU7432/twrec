@@ -184,5 +184,6 @@ ia upload <streamer>-<YYYY-MM-DD> <file.mp4> \
 
 ## Notes
 
+- If twrec is killed (e.g. `kill -9`), streamlink may keep recording; until it ends, twrec does not process or delete that file, and picks it up afterwards
 - Item names like `<streamer>-<date>` live in a namespace shared across all of IA. If someone else already owns an item with that name, the upload fails with 403; add a prefix to the `identifier` template
 - Before uploading other people's streams, check copyright and IA's terms of use

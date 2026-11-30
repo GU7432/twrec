@@ -180,9 +180,12 @@ class Segment:
         self.log = open(folder / "streamlink.log", "ab")
         self.log.write(f"\n=== {now.isoformat()} {self.file.name} ===\n".encode())
         self.log.flush()
-        # Separate session: we forward Ctrl+C ourselves so streamlink can shut down cleanly
+        # Separate session: we forward Ctrl+C ourselves so streamlink can shut down cleanly.
+        # It also inherits the lock: if twrec dies (kill -9, out of memory) it keeps recording, and
+        # until it is done nothing may finalize, remux, upload or delete the file
         self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=self.log,
-                                     stderr=subprocess.STDOUT, start_new_session=True)
+                                     stderr=subprocess.STDOUT, start_new_session=True,
+                                     pass_fds=(self.lock,))
         self.started = time.time()
 
     def running(self) -> bool:

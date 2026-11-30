@@ -91,7 +91,7 @@ def test_job_is_listed_exactly_once_while_remuxing_and_uploading(
         watcher.write_state()
         seen[step] = status_output(cfg, capsys), twrec.web.web_snapshot(cfg)
 
-    def remux(src):
+    def remux(src, lock):
         look("remuxing")
         tmp = twrec.jobs.remux_tmp(src)
         tmp.write_bytes(src.read_bytes())

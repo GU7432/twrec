@@ -255,7 +255,7 @@ def process_job(cfg: Config, path: Path, progress, retry: bool = False, on_start
         job = json.loads(path.read_text("utf-8"))
         if not retry and job.get("status") == "failed" and time.time() < job.get("next_try", 0):
             return False
-        media = prepare_job(cfg, path, job)
+        media = prepare_job(cfg, path, job, lock)
         if media is None:
             return True
         st = media.stat()

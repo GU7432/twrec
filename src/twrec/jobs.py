@@ -60,7 +60,8 @@ def watcher_pid(cfg: Config) -> int | None:
 #   remuxing also happens for channels/runs with uploads off, after which the job stays `ready`;
 #   on failure it becomes `failed` and a retry is scheduled.
 # Each sidecar has a .lock (flock) held by the process currently recording/uploading it;
-# if that process dies, the lock is released automatically.
+# if that process dies, the lock is released automatically. The streamlink or ffmpeg working on the
+# file inherits the lock, so if it outlives twrec, the job stays locked until it is done too.
 # Files are recorded under a temporary name and only get a part number and their final
 # name once finished (and known to be valid), so part numbers never have gaps.
 
@@ -181,8 +182,9 @@ def remux_tmp(src: Path) -> Path:
     return src.with_name(src.stem + ".part.mp4")
 
 
-def remux(src: Path) -> Path | None:
-    """Remux src into remux_tmp(src) and return that, or None on failure. Leaves src alone."""
+def remux(src: Path, lock: int | None = None) -> Path | None:
+    """Remux src into remux_tmp(src) and return that, or None on failure. Leaves src alone.
+    lock is the job's lock, which ffmpeg inherits: if it outlives twrec, nothing else may write its output."""
     if not shutil.which("ffmpeg"):
         log.warning("ffmpeg not found, skipping mp4 remux")
         return None
@@ -190,7 +192,7 @@ def remux(src: Path) -> Path | None:
     r = subprocess.run(
         ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(src),
          "-map", "0", "-c", "copy", "-movflags", "+faststart", str(tmp)],
-        capture_output=True, text=True,
+        capture_output=True, text=True, pass_fds=() if lock is None else (lock,),
     )
     if r.returncode != 0 or not tmp.exists() or tmp.stat().st_size == 0:
         log.warning("mp4 remux of %s failed, keeping the original .ts: %s", src.name, r.stderr.strip()[-300:])
@@ -205,7 +207,7 @@ def needs_remux(cfg: Config, job: dict) -> bool:
     return cfg.remux_mp4 and f.endswith(".ts") and job.get("remux_skipped") != f
 
 
-def remux_job(cfg: Config, path: Path, job: dict, src: Path) -> Path:
+def remux_job(cfg: Config, path: Path, job: dict, src: Path, lock: int | None = None) -> Path:
     """Remux src and point the job at the mp4 (or mark the remux as skipped). Returns the job's media
     file; the original is left for prepare_job to delete.
 
@@ -221,7 +223,7 @@ def remux_job(cfg: Config, path: Path, job: dict, src: Path) -> Path:
         job.pop("remux_to", None)
         job["status"] = "remuxing"
         write_json(path, job)
-        if tmp := remux(src):
+        if tmp := remux(src, lock):
             plock = try_lock(cfg.base / ".parts.lock", block=True)
             try:
                 dst = free_path(cfg, src.with_suffix(".mp4"), src)
@@ -240,8 +242,8 @@ def remux_job(cfg: Config, path: Path, job: dict, src: Path) -> Path:
     return dst or src
 
 
-def prepare_job(cfg: Config, path: Path, job: dict) -> Path | None:
-    """With the job's lock held: finalize a leftover interrupted recording and remux it to mp4 if
+def prepare_job(cfg: Config, path: Path, job: dict, lock: int | None = None) -> Path | None:
+    """With the job's lock held (and passed as lock): finalize a leftover interrupted recording and remux it to mp4 if
     enabled. Returns the media file, or None if the job was removed."""
     media = job_media(path, job)
     if not media.exists():
@@ -256,7 +258,7 @@ def prepare_job(cfg: Config, path: Path, job: dict) -> Path | None:
         finalize_job(cfg, path, job)
         media = path.parent / job["file"]
     if needs_remux(cfg, job):
-        media = remux_job(cfg, path, job, media)
+        media = remux_job(cfg, path, job, media, lock)
     if "remuxed_from" in job:  # the job points at the mp4 now, so the original can go (also after an interruption)
         (path.parent / job["remuxed_from"]).unlink(missing_ok=True)
         del job["remuxed_from"]
@@ -292,7 +294,7 @@ def remux_only(cfg: Config, path: Path) -> bool:
         job = json.loads(path.read_text("utf-8"))
         if "identifier" in job and "remuxed_from" not in job and not needs_remux(cfg, job):
             return False
-        prepare_job(cfg, path, job)
+        prepare_job(cfg, path, job, lock)
         return True
     finally:
         unlock(lock)
