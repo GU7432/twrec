@@ -2,7 +2,7 @@
 
 [English](README.md) | 繁體中文
 
-Twitch 直播監控錄製，錄完自動上傳 Internet Archive。純 CLI，單一 Python 檔（`src/twrec/__init__.py`）。
+Twitch 直播監控錄製，錄完自動上傳 Internet Archive。純 CLI，以 Python 撰寫（`src/twrec/`）。
 
 - 開播檢測：Twitch GQL 批次查詢（做法取自 [biliup](https://github.com/biliup/biliup)），一次最多 30 個頻道
 - 錄製：streamlink（內建 Twitch 廣告過濾），可選擇分段

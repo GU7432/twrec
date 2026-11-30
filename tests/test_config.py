@@ -2,7 +2,7 @@
 
 import pytest
 
-import twrec
+import twrec.config
 
 
 @pytest.mark.parametrize("key, ia", [
@@ -32,5 +32,5 @@ def test_valid_templates_are_accepted(make_cfg):
 
 def test_default_config_is_valid(tmp_path):
     path = tmp_path / "config.toml"
-    path.write_text(twrec.DEFAULT_CONFIG, "utf-8")
-    twrec.Config(path)
+    path.write_text(twrec.config.DEFAULT_CONFIG, "utf-8")
+    twrec.config.Config(path)

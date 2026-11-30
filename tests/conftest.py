@@ -1,11 +1,14 @@
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import requests
 
-import twrec
+import twrec.config
+import twrec.jobs
+import twrec.util
 
 MEDIA = b"v" * 100_000  # above the 64 KiB "too small, discard" limit
 
@@ -23,10 +26,10 @@ def isolated(monkeypatch):
 
 @pytest.fixture
 def make_cfg(tmp_path):
-    def make(top: str = "remux_mp4 = false", ia: str = "") -> twrec.Config:
+    def make(top: str = "remux_mp4 = false", ia: str = "") -> twrec.config.Config:
         path = tmp_path / "config.toml"
         path.write_text(f'{top}\n[ia]\naccess_key = "a"\nsecret_key = "s"\n{ia}\n', "utf-8")
-        return twrec.Config(path)
+        return twrec.config.Config(path)
 
     return make
 
@@ -39,7 +42,7 @@ def make_job():
         folder.mkdir(parents=True, exist_ok=True)
         (folder / f"{name}.ts").write_bytes(MEDIA)
         path = folder / f"{name}.job.json"
-        twrec.write_json(path, {"status": "recording", "login": login, "name": login.title(),
+        twrec.util.write_json(path, {"status": "recording", "login": login, "name": login.title(),
                                 "date": "2026-01-02", "stream_id": "42", "stream_title": "Hello",
                                 "file": f"{name}.ts", "attempts": 0, **fields})
         return path
@@ -56,8 +59,8 @@ def clock(monkeypatch):
         c.sleeps.append(sec)
         c.now += sec
 
-    monkeypatch.setattr(twrec.time, "time", lambda: c.now)
-    monkeypatch.setattr(twrec.time, "sleep", sleep)
+    monkeypatch.setattr(time, "time", lambda: c.now)
+    monkeypatch.setattr(time, "sleep", sleep)
     return c
 
 
@@ -66,4 +69,4 @@ def load(path: Path) -> dict:
 
 
 def media_names(folder: Path) -> list[str]:
-    return sorted(p.name for p in folder.iterdir() if p.suffix in twrec.MEDIA_SUFFIXES)
+    return sorted(p.name for p in folder.iterdir() if p.suffix in twrec.jobs.MEDIA_SUFFIXES)

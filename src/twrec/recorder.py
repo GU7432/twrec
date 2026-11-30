@@ -1,0 +1,470 @@
+"""Live detection, recording (via streamlink) and the watcher that runs everything."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+import requests
+
+from .config import Config, read_channel_opts
+from .ia import ia_ready, maybe_derive, maybe_verify, process_job
+from .jobs import finalize_job, job_identifier, list_jobs, lock_path, remux_only
+from .util import hms, human, parse_time, try_lock, unlock, write_json
+from .web import parse_listen, serve_web
+
+log = logging.getLogger("twrec")
+
+
+# ───────────────────────── Twitch ─────────────────────────
+
+CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko"  # Twitch web client's public Client-ID (same as biliup)
+GQL_URL = "https://gql.twitch.tv/gql"
+GQL_BATCH = 30  # max operations per GQL batch request
+STREAM_QUERY = (
+    "query($login:String!){user(login:$login){login displayName "
+    "stream{id title type createdAt game{name}}}}"
+)
+
+
+class Twitch:
+    """Live checks via GQL; falls back to anonymous requests if auth_token is rejected (same as biliup)."""
+
+    def __init__(self, auth_token: str | None):
+        self.auth_token = auth_token
+
+    def _post(self, ops: list) -> list:
+        while True:
+            h = {"Client-ID": CLIENT_ID, "Content-Type": "text/plain;charset=UTF-8"}
+            if self.auth_token:
+                h["Authorization"] = f"OAuth {self.auth_token}"
+            r = requests.post(GQL_URL, headers=h, data=json.dumps(ops), timeout=15)
+            try:
+                body = r.json()
+            except ValueError:
+                body = None
+            unauthorized = r.status_code == 401 or (
+                isinstance(body, dict) and body.get("error") == "Unauthorized"
+            )
+            if unauthorized and self.auth_token:
+                log.warning("Twitch auth_token rejected; falling back to anonymous requests")
+                self.auth_token = None
+                continue
+            r.raise_for_status()
+            if not isinstance(body, list):
+                raise RuntimeError(f"Unexpected Twitch GQL response: {str(body)[:200]}")
+            return body
+
+    def check(self, logins: list[str]) -> dict[str, dict | None]:
+        """Return {login: stream info, or None if offline}."""
+        result: dict[str, dict | None] = {}
+        for i in range(0, len(logins), GQL_BATCH):
+            chunk = logins[i : i + GQL_BATCH]
+            ops = [{"query": STREAM_QUERY, "variables": {"login": l}} for l in chunk]
+            for login, resp in zip(chunk, self._post(ops)):
+                user = ((resp or {}).get("data") or {}).get("user") or {}
+                s = user.get("stream")
+                if s and s.get("type") == "live":
+                    result[login] = {
+                        "id": s.get("id") or "0",
+                        "title": s.get("title") or "",
+                        "game": (s.get("game") or {}).get("name") or "",
+                        "created_at": s.get("createdAt") or "",
+                        "display_name": user.get("displayName") or login,
+                    }
+                else:
+                    result[login] = None
+        return result
+
+
+# ───────────────────────── Recording ─────────────────────────
+# items.json: {login: {identifier, date, last}} - the item each channel last recorded into and when
+# it was last seen recording, so a recording shortly after a disconnect continues the same item.
+
+
+def append_history(cfg: Config, rec: dict) -> None:
+    try:
+        with open(cfg.history_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError as e:
+        log.warning("Failed to write history.jsonl: %s", e)
+
+
+def streamlink_bin() -> str:
+    local = Path(sys.executable).parent / "streamlink"
+    return str(local) if local.exists() else "streamlink"
+
+
+_items_lock = threading.Lock()
+
+
+def update_items(cfg: Config, fn=None) -> dict:
+    with _items_lock:
+        try:
+            items = json.loads(cfg.items_file.read_text("utf-8"))
+        except (OSError, ValueError):
+            items = {}
+        if fn:
+            fn(items)
+            write_json(cfg.items_file, items)
+        return items
+
+
+class Segment:
+    """One streamlink process = one file."""
+
+    def __init__(self, cfg: Config, login: str, stream: dict, token: str | None,
+                 duration: int, item: dict | None = None):
+        self.cfg, self.login = cfg, login
+        now = datetime.now().astimezone(cfg.tz)
+        folder = cfg.output_dir / login
+        folder.mkdir(parents=True, exist_ok=True)
+        stem = f"rec_{login}_{now:%Y%m%d_%H%M%S_%f}"
+        self.file = folder / f"{stem}.ts"
+        self.job_path = folder / f"{stem}.job.json"
+        self.lock = try_lock(lock_path(self.job_path))
+        started = parse_time(stream["created_at"]) if stream["created_at"] else now
+        self.job = {
+            "status": "recording",
+            "login": login,
+            "name": stream["display_name"],
+            "date": item["date"] if item else f"{started.astimezone(cfg.tz):%Y-%m-%d}",
+            "stream_id": stream["id"],
+            "stream_title": stream["title"],
+            "game": stream.get("game", ""),
+            "file": self.file.name,
+            "recorded_at": now.isoformat(),
+            "attempts": 0,
+        }
+        if item:
+            self.job["item"] = item["identifier"]
+        write_json(self.job_path, self.job)
+
+        cmd = [streamlink_bin(), "--stream-segment-threads", "3", "--retry-open", "3",
+               "--force", "--output", str(self.file)]
+        if token:
+            cmd += ["--twitch-api-header", f"Authorization=OAuth {token}"]
+        if duration:
+            cmd += ["--stream-segmented-duration", f"{duration}s"]
+        cmd += cfg.streamlink_args
+        cmd += [f"https://www.twitch.tv/{login}", cfg.quality]
+
+        self.log = open(folder / "streamlink.log", "ab")
+        self.log.write(f"\n=== {now.isoformat()} {self.file.name} ===\n".encode())
+        self.log.flush()
+        # Separate session: we forward Ctrl+C ourselves so streamlink can shut down cleanly
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=self.log,
+                                     stderr=subprocess.STDOUT, start_new_session=True)
+        self.started = time.time()
+
+    def running(self) -> bool:
+        return self.proc.poll() is None
+
+    def stop(self) -> None:
+        if self.running():
+            self.proc.send_signal(signal.SIGINT)
+
+    def finish(self) -> bool:
+        """Wait for the process to exit and finalize the file. Returns whether a valid file was produced."""
+        self.proc.wait()
+        self.log.close()
+        try:
+            size = self.file.stat().st_size if self.file.exists() else 0
+            if size < 64 * 1024:
+                log.warning("[%s] Segment ended but file is too small (%s), discarding; see %s", self.login,
+                            human(size), self.cfg.output_dir / self.login / "streamlink.log")
+                self.file.unlink(missing_ok=True)
+                self.job_path.unlink(missing_ok=True)
+                lock_path(self.job_path).unlink(missing_ok=True)
+                return False
+            finalize_job(self.cfg, self.job_path, self.job)
+            append_history(self.cfg, {
+                "end": time.time(), "start": self.started, "duration": time.time() - self.started,
+                "login": self.login, "name": self.job.get("name"),
+                "title": self.job.get("stream_title"), "game": self.job.get("game"),
+                "stream_id": self.job.get("stream_id"), "size": size,
+                "file": self.job["file"], "identifier": self.job["identifier"]})
+            log.info("[%s] File done: %s (%s, %s) -> item %s", self.login, self.job["file"],
+                     human(size), hms(time.time() - self.started), self.job["identifier"])
+            return True
+        finally:
+            unlock(self.lock)
+
+
+class Session(threading.Thread):
+    """Continuous recording of one channel. When segmenting, the next segment is started when time is
+    up, and the old one keeps recording for `overlap` more seconds before ending on its own."""
+
+    def __init__(self, watcher: Watcher, login: str, stream: dict):
+        super().__init__(daemon=True, name=f"rec-{login}")
+        self.w, self.cfg, self.login, self.stream = watcher, watcher.cfg, login, stream
+        self.stop_ev = threading.Event()
+        self.current: Segment | None = None
+        self.active: list[Segment] = []
+        self.finishers: list[threading.Thread] = []
+        self.ok = False
+        self.started = time.time()
+        self.item: dict | None = None  # {identifier, date} shared by every file of this session
+        prev = update_items(self.cfg).get(login)
+        if prev and self.cfg.reconnect_window and time.time() - prev.get("last", 0) <= self.cfg.reconnect_window:
+            self.item = {"identifier": prev["identifier"], "date": prev["date"]}
+            log.info("[%s] Previous recording ended %s ago; continuing item %s", login,
+                     hms(time.time() - prev["last"]), prev["identifier"])
+
+    def _touch(self) -> None:
+        """Record that this channel is still recording into self.item (for reconnect_window)."""
+        if self.item:
+            item = {**self.item, "last": time.time()}
+            try:
+                update_items(self.cfg, lambda d: d.__setitem__(self.login, item))
+            except OSError as e:
+                log.warning("Failed to write items.json: %s", e)
+
+    def _new_segment(self, stream: dict) -> Segment:
+        dur = self.cfg.segment + self.cfg.overlap if self.cfg.segment else 0
+        seg = Segment(self.cfg, self.login, stream, self.w.twitch.auth_token, dur, self.item)
+        self.active.append(seg)  # first of all: streamlink is running now, so _abort must know about it
+        self.current = seg
+        if self.item is None:
+            self.item = {"identifier": job_identifier(self.cfg, seg.job), "date": seg.job["date"]}
+        self._touch()
+        return seg
+
+    def _finish(self, seg: Segment) -> None:
+        try:
+            self.ok |= seg.finish()
+        except Exception:
+            log.exception("[%s] Failed to finalize file", self.login)
+        finally:
+            if seg in self.active:
+                self.active.remove(seg)
+            self._touch()
+
+    def run(self) -> None:
+        try:
+            self._run()
+        except Exception:
+            log.exception("[%s] Recording error", self.login)
+            self._abort()
+        finally:
+            self.w._rec_done(self)
+
+    def _abort(self) -> None:
+        """After an error: stop every streamlink of this session and finalize what it recorded. Otherwise
+        they would keep recording unnoticed (next to the watcher's next attempt) and their jobs stay locked."""
+        for s in list(self.active):
+            s.stop()
+        for t in self.finishers:
+            t.join()
+        for s in list(self.active):  # the ones no finisher took care of
+            self._finish(s)
+
+    def _run(self) -> None:
+        stream = self.stream
+        log.info("[%s] Recording started: %s", self.login, stream["title"])
+        seg = self._new_segment(stream)
+        while True:
+            deadline = seg.started + self.cfg.segment if self.cfg.segment else float("inf")
+            touched = time.time()
+            while seg.running() and not self.stop_ev.is_set() and time.time() < deadline:
+                self.stop_ev.wait(1)
+                if time.time() - touched >= 60:  # so a crash mid-recording still counts as recent
+                    self._touch()
+                    touched = time.time()
+            if self.stop_ev.is_set() or not seg.running():
+                break  # stopped, or stream ended/disconnected (the watcher re-checks and resumes recording)
+            # Segment time is up: make sure the stream is still live, then start the next segment;
+            # the old one records for another `overlap` seconds
+            try:
+                fresh = self.w.twitch.check([self.login]).get(self.login)
+            except Exception as e:
+                log.warning("[%s] Live check before new segment failed (%s); starting it anyway", self.login, e)
+                fresh = stream
+            if not fresh:
+                break
+            if fresh["id"] != stream["id"]:
+                log.info("[%s] New stream detected: %s", self.login, fresh["title"])
+            stream = fresh
+            old, seg = seg, self._new_segment(stream)
+            t = threading.Thread(target=self._finish, args=(old,), daemon=True)
+            t.start()
+            self.finishers.append(t)  # only once started: _abort joins these
+        if self.stop_ev.is_set():
+            for s in list(self.active):
+                s.stop()
+        self._finish(seg)
+        for t in self.finishers:
+            t.join()
+
+    def stop(self) -> None:
+        self.stop_ev.set()
+        for s in list(self.active):
+            s.stop()
+
+
+# ───────────────────────── Watcher ─────────────────────────
+
+
+class Watcher:
+    def __init__(self, cfg: Config, upload: bool):
+        self.cfg = cfg
+        self.twitch = Twitch(cfg.auth_token)
+        self.upload = upload and ia_ready(cfg)
+        self.stop_ev = threading.Event()
+        self.wake_ev = threading.Event()
+        self.recs: dict[str, Session] = {}
+        self.cooldown: dict[str, float] = {}
+        self.live: dict[str, dict | None] = {}
+        self.upload_state: dict | None = None
+        self.last_check = 0.0
+        self.lock = threading.Lock()
+
+    def _rec_done(self, rec: Session) -> None:
+        with self.lock:
+            if self.recs.get(rec.login) is rec:
+                del self.recs[rec.login]
+            if not rec.ok:  # nothing recorded: cool down to avoid a restart loop
+                self.cooldown[rec.login] = time.time() + 120
+        self.wake_ev.set()  # re-check right away and resume recording if still live
+
+    def check(self) -> None:
+        channels = self.cfg.channels()
+        if not channels:
+            self.live = {}
+            return
+        try:
+            live = self.twitch.check(channels)
+        except Exception as e:
+            log.warning("Live check failed: %s", e)
+            return
+        for login, stream in live.items():
+            was = self.live.get(login)
+            if stream and not was:
+                log.info("[%s] Went live: %s", login, stream["title"])
+            elif was and not stream:
+                log.info("[%s] Went offline", login)
+        self.live = live
+        with self.lock:
+            for login, stream in live.items():
+                if not stream or login in self.recs or self.stop_ev.is_set():
+                    continue
+                if time.time() < self.cooldown.get(login, 0):
+                    continue
+                rec = Session(self, login, stream)
+                self.recs[login] = rec
+                rec.start()
+
+    def worker(self) -> None:
+        """Remuxes finished recordings and, where uploads are on, uploads them."""
+        def progress(sent, total):
+            if self.upload_state is not None:
+                self.upload_state.update(sent=sent, total=total)
+
+        while not self.stop_ev.is_set():
+            did = False
+            upload_opts = read_channel_opts(self.cfg.channels_file)
+            for path, job in list_jobs(self.cfg):
+                if self.stop_ev.is_set():
+                    break
+                if job.get("status") == "recording" and job.get("login") in self.recs:
+                    continue
+                if not (self.upload and upload_opts.get(job.get("login"), True)):
+                    # uploads off (for this channel or this run): only remux and keep the file locally;
+                    # it uploads once uploads are re-enabled
+                    if self.cfg.remux_mp4:
+                        try:
+                            did |= remux_only(self.cfg, path)
+                        except Exception:
+                            log.exception("Error while remuxing job %s", path.name)
+                    continue
+                self.upload_state = {"file": job.get("file"), "sent": 0, "total": 0,
+                                     "identifier": job.get("identifier")}
+                try:
+                    did |= process_job(self.cfg, path, progress)
+                except Exception:
+                    log.exception("Error while processing job %s", path.name)
+                finally:
+                    self.upload_state = None
+            if self.upload:
+                try:
+                    maybe_derive(self.cfg)
+                except Exception:
+                    log.exception("Error while checking the derive queue")
+                try:
+                    maybe_verify(self.cfg)
+                except Exception:
+                    log.exception("Error while checking the verify queue")
+            if not did:
+                self.stop_ev.wait(20)
+
+    def write_state(self) -> None:
+        with self.lock:
+            recs = dict(self.recs)
+        chans = {}
+        for login in self.cfg.channels():
+            s = self.live.get(login)
+            r = recs.get(login)
+            seg = r.current if r else None
+            active = list(r.active) if r else []
+            chans[login] = {
+                "live": bool(s),
+                "name": (s or {}).get("display_name", login),
+                "title": (s or {}).get("title", ""),
+                "game": (s or {}).get("game", ""),
+                "live_since": (s or {}).get("created_at", ""),
+                "recording": str(seg.file) if seg else None,
+                "files": [str(x.file) for x in active],
+                "rec_started": r.started if r else None,
+                "seg_started": seg.started if seg else None,
+                "segments": len(active),
+            }
+        write_json(self.cfg.state_file, {
+            "pid": os.getpid(), "updated": time.time(), "last_check": self.last_check,
+            "upload_enabled": self.upload, "channels": chans, "upload": self.upload_state,
+        })
+
+    def run(self, web: str | None = None) -> None:
+        cfg = self.cfg
+        cfg.output_dir.mkdir(parents=True, exist_ok=True)
+        lock = try_lock(cfg.lock_file)
+        if lock is None:
+            sys.exit("Another `twrec run` is already running (see `twrec status`)")
+        if web:
+            host, port = parse_listen(web)
+            threading.Thread(target=serve_web, args=(cfg, host, port), daemon=True,
+                             name="web").start()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, lambda *_: (self.stop_ev.set(), self.wake_ev.set()))
+        seg = (f"segments every {hms(cfg.segment)}, {cfg.overlap}s overlap" if cfg.segment
+               else "no segmenting")
+        log.info("Watching %d channels (checking every %ds, %s), IA upload: %s",
+                 len(cfg.channels()), cfg.check_interval, seg, "on" if self.upload else "off")
+        if self.upload or cfg.remux_mp4:
+            threading.Thread(target=self.worker, daemon=True, name="worker").start()
+        try:
+            while not self.stop_ev.is_set():
+                if self.wake_ev.is_set() or time.time() - self.last_check >= cfg.check_interval:
+                    self.wake_ev.clear()
+                    self.last_check = time.time()
+                    self.check()
+                self.write_state()
+                self.wake_ev.wait(5)  # wake immediately when a recording ends or a stop signal arrives
+        finally:
+            log.info("Stopping, waiting for recordings to finish...")
+            with self.lock:
+                recs = list(self.recs.values())
+            for r in recs:
+                r.stop()
+            for r in recs:
+                r.join(timeout=60)
+            cfg.state_file.unlink(missing_ok=True)
+            unlock(lock)
+            log.info("Stopped. Files not yet uploaded will be uploaded on the next run.")

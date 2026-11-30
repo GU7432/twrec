@@ -1,0 +1,203 @@
+"""config.toml and channels.txt."""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+import tomllib
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from .util import write_text_atomic
+
+
+# ───────────────────────── Config ─────────────────────────
+
+DEFAULT_CONFIG = """\
+# twrec config (relative paths are resolved against this file's directory)
+
+check_interval = 30          # how often to check who is live (seconds)
+timezone = ""                # IANA time zone for {date} and file names, e.g. "Asia/Taipei"; empty = system local time
+output_dir = "recordings"    # where recordings are stored
+channels_file = "channels.txt"
+quality = "best"             # streamlink quality, e.g. "best" / "1080p60,best"
+segment = ""                 # segment length, e.g. "2h", "90m"; empty = no segmenting
+segment_overlap = 15         # seconds consecutive segments overlap (next one starts early so nothing is lost)
+reconnect_window = "30m"     # a recording starting within this long after the channel's previous one ended joins the
+                             # same item and keeps its {date} (disconnects / restarts past midnight); 0 = off
+remux_mp4 = true             # losslessly remux finished recordings to mp4 with ffmpeg, uploaded or not (requires ffmpeg)
+streamlink_args = []         # extra streamlink arguments
+
+[twitch]
+auth_token = ""              # optional: auth-token cookie from your browser (sub/Turbo accounts skip ads)
+
+[ia]
+enabled = true
+# Get keys at https://archive.org/account/s3.php
+# or set the IA_ACCESS_KEY / IA_SECRET_KEY environment variables instead
+access_key = ""
+secret_key = ""
+# Naming templates. Variables: {login} channel login, {name} display name,
+#   {date} stream start date (local time), {stream_id}, {title} stream title at start
+identifier = "{login}-{date}"            # same streamer + same day go into one item
+filename = "{login}-{date}"              # -p1, -p2, ... appended when there are several files
+title = "{login} VOD - {date}"
+subject = ["VOD", "livestream", "{login}"]
+mediatype = "movies"
+collection = ""              # empty = unspecified, IA decides (like `ia upload` without a collection)
+queue_derive = true          # let IA generate derivatives/previews; queued once per item after all files upload
+derive_delay = 3600          # seconds to wait after the last upload before deriving (lets reconnect recordings join)
+delete_after_upload = true   # delete local files once IA lists them with a matching MD5 and keep_hours has passed
+keep_hours = 72              # hours to keep local files after upload before deleting (0 = as soon as verified)
+
+[ia.extra_metadata]          # extra item metadata (optional; templates work here too)
+# description = "Twitch stream recording of {name}"
+"""
+DURATION_RE = re.compile(r"^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$")
+
+
+def parse_duration(s) -> int:
+    """'2h' / '90m' / '1h30m' / '45s' or a bare number (seconds) -> seconds; empty -> 0 (no segmenting)."""
+    if not s:
+        return 0
+    if isinstance(s, (int, float)) or str(s).isdigit():
+        return int(s)
+    m = DURATION_RE.match(str(s).strip().lower())
+    if not m or not any(m.groups()):
+        sys.exit(f"Cannot parse segment length: {s!r} (e.g. 2h, 90m, 1h30m)")
+    h, mi, se = (int(x or 0) for x in m.groups())
+    return h * 3600 + mi * 60 + se
+
+
+def name_vars(job: dict) -> dict:
+    return {"login": job["login"], "name": job.get("name") or job["login"],
+            "date": job["date"], "stream_id": job.get("stream_id", ""),
+            "title": job.get("stream_title", "")}
+
+
+class Config:
+    def __init__(self, path: Path):
+        self.path = path.resolve()
+        self.base = self.path.parent
+        if not self.path.exists():
+            sys.exit(f"Config file {self.path} not found; run `twrec init` first")
+        d = tomllib.loads(self.path.read_text("utf-8"))
+        tw, ia = d.get("twitch", {}), d.get("ia", {})
+        self.check_interval = max(10, int(d.get("check_interval", 30)))
+        self.output_dir = self.base / d.get("output_dir", "recordings")
+        self.channels_file = self.base / d.get("channels_file", "channels.txt")
+        self.quality = d.get("quality", "best")
+        self.segment = parse_duration(d.get("segment", ""))
+        self.overlap = max(0, int(d.get("segment_overlap", 15)))
+        self.reconnect_window = parse_duration(d.get("reconnect_window", "30m"))
+        tz = str(d.get("timezone", "") or "").strip()
+        try:
+            self.tz = ZoneInfo(tz) if tz else None  # None = system local time
+        except (ZoneInfoNotFoundError, ValueError):
+            sys.exit(f"Unknown timezone: {tz!r} (use an IANA name such as Asia/Taipei)")
+        self.remux_mp4 = bool(d.get("remux_mp4", True))
+        self.streamlink_args = list(d.get("streamlink_args", []))
+        self.auth_token = tw.get("auth_token", "") or None
+        self.ia_enabled = bool(ia.get("enabled", True))
+        self.ia_access = ia.get("access_key") or os.environ.get("IA_ACCESS_KEY", "")
+        self.ia_secret = ia.get("secret_key") or os.environ.get("IA_SECRET_KEY", "")
+        self.ia_identifier = ia.get("identifier", "{login}-{date}")
+        self.ia_filename = ia.get("filename", "{login}-{date}")
+        self.ia_title = ia.get("title", "{login} VOD - {date}")
+        self.ia_subject = list(ia.get("subject", ["VOD", "livestream", "{login}"]))
+        self.ia_mediatype = ia.get("mediatype", "movies")
+        self.ia_collection = ia.get("collection", "")
+        self.ia_derive = bool(ia.get("queue_derive", True))
+        self.ia_derive_delay = max(0, int(ia.get("derive_delay", 3600)))
+        self.derive_file = self.base / "derive.json"
+        self.ia_delete = bool(ia.get("delete_after_upload", True))
+        self.ia_keep_hours = max(0.0, float(ia.get("keep_hours", 72)))
+        self.verify_file = self.base / "verify.json"
+        self.ia_extra = dict(ia.get("extra_metadata", {}))
+        self.state_file = self.base / "state.json"
+        self.lock_file = self.base / ".twrec.lock"
+        self.parts_file = self.base / "parts.json"
+        self.items_file = self.base / "items.json"
+        self.history_file = self.base / "history.jsonl"
+        self._check_templates()
+
+    def _check_templates(self) -> None:
+        """Reject bad templates up front; otherwise they only fail once something is being recorded."""
+        templates = [("identifier", self.ia_identifier), ("filename", self.ia_filename), ("title", self.ia_title)]
+        templates += [("subject", x) for x in self.ia_subject]
+        for k, val in self.ia_extra.items():
+            templates += [(f"extra_metadata.{k}", x) for x in (val if isinstance(val, list) else [val])]
+        # Optional values stay empty, as they can be in a real job
+        sample = name_vars({"login": "login", "date": "2026-01-01"})
+        for key, template in templates:
+            try:
+                str(template).format(**sample)
+            except (LookupError, ValueError, AttributeError, TypeError) as e:
+                sys.exit(f"Invalid template in {self.path}: [ia] {key} = {template!r} ({type(e).__name__}: {e}); "
+                         f"available variables: {', '.join(f'{{{v}}}' for v in sample)}; "
+                         "write {{ and }} for literal braces")
+
+    def channels(self) -> list[str]:
+        return read_channels(self.channels_file)
+
+    def upload_on(self, login: str) -> bool:
+        """Whether uploads are enabled for a channel (off if its channels.txt line has no-upload; unlisted channels count as on)."""
+        return read_channel_opts(self.channels_file).get(login, True)
+
+
+# ───────────────────────── Channels ─────────────────────────
+
+LOGIN_RE = re.compile(r"(?:twitch\.tv/)?([A-Za-z0-9_]{1,25})/?$")
+
+
+def parse_login(s: str) -> str | None:
+    m = LOGIN_RE.search(s.strip())
+    return m.group(1).lower() if m else None
+
+
+NO_UPLOAD = "no-upload"  # per-line option in channels.txt: `<channel> no-upload` = record only, never upload
+
+
+def parse_channel_line(line: str) -> tuple[str, bool] | None:
+    """'login [no-upload]  # comment' -> (login, upload_enabled); None for blank/invalid lines."""
+    tok = line.split("#", 1)[0].split()
+    if not tok or not (login := parse_login(tok[0])):
+        return None
+    return login, NO_UPLOAD not in (t.lower() for t in tok[1:])
+
+
+def read_channel_opts(path: Path) -> dict[str, bool]:
+    """{login: upload_enabled}, in file order."""
+    out: dict[str, bool] = {}
+    if path.exists():
+        for line in path.read_text("utf-8").splitlines():
+            if (c := parse_channel_line(line)) and c[0] not in out:
+                out[c[0]] = c[1]
+    return out
+
+
+def read_channels(path: Path) -> list[str]:
+    return list(read_channel_opts(path))
+
+
+def set_channel_upload(path: Path, logins: set[str], on: bool) -> list[str]:
+    """Set or clear the no-upload flag for these channels in channels.txt, preserving comments and
+    other lines. Returns the channels that actually changed."""
+    if not path.exists():
+        return []
+    lines, changed = [], []
+    for line in path.read_text("utf-8").splitlines():
+        c = parse_channel_line(line)
+        if c and c[0] in logins:
+            body, sep, comment = line.partition("#")
+            tok = [t for t in body.split() if t.lower() != NO_UPLOAD]
+            if not on:
+                tok.append(NO_UPLOAD)
+            new = " ".join(tok) + (f"  {sep}{comment}" if sep else "")
+            if c[1] != on:
+                changed.append(c[0])
+            line = new
+        lines.append(line)
+    write_text_atomic(path, "\n".join(lines) + "\n")
+    return changed

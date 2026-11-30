@@ -1,11 +1,13 @@
 """Finalizing (naming) and remuxing, including recovery after an interruption at any point."""
 
+import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-import twrec
+import twrec.jobs
 from conftest import MEDIA, load, media_names
 
 
@@ -41,8 +43,8 @@ def ffmpeg(monkeypatch):
             Path(cmd[-1]).write_bytes(Path(cmd[cmd.index("-i") + 1]).read_bytes())
         return SimpleNamespace(returncode=0 if state.ok else 1, stderr="")
 
-    monkeypatch.setattr(twrec.shutil, "which", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setattr(twrec.subprocess, "run", run)
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(subprocess, "run", run)
     return state
 
 
@@ -53,7 +55,7 @@ def test_part_numbers_without_segmenting(make_cfg, make_job):
     cfg = make_cfg()
     for i in range(3):
         path = make_job(cfg, f"rec_{i}")
-        twrec.finalize_job(cfg, path, load(path))
+        twrec.jobs.finalize_job(cfg, path, load(path))
         assert load(path)["part"] == i + 1
     assert media_names(path.parent) == ["foo-2026-01-02-p2.ts", "foo-2026-01-02-p3.ts", "foo-2026-01-02.ts"]
 
@@ -61,7 +63,7 @@ def test_part_numbers_without_segmenting(make_cfg, make_job):
 def test_segmented_recordings_always_get_a_suffix(make_cfg, make_job):
     cfg = make_cfg('segment = "2h"')
     path = make_job(cfg)
-    twrec.finalize_job(cfg, path, load(path))
+    twrec.jobs.finalize_job(cfg, path, load(path))
     assert load(path)["file"] == "foo-2026-01-02-p1.ts"
 
 
@@ -69,7 +71,7 @@ def test_part_numbers_are_counted_per_item(make_cfg, make_job):
     cfg = make_cfg()
     for login in ("foo", "bar"):
         path = make_job(cfg, login=login)
-        twrec.finalize_job(cfg, path, load(path))
+        twrec.jobs.finalize_job(cfg, path, load(path))
         assert load(path)["part"] == 1
 
 
@@ -78,7 +80,7 @@ def test_templates_and_sanitizing(make_cfg, make_job):
                       + 'filename = "{title}"\ntitle = "{name}: {title}"\nsubject = ["x", "{login}"]\n'
                         'collection = "c"\n[ia.extra_metadata]\nlanguage = "{login}-lang"\ntags = ["{date}"]')
     path = make_job(cfg, stream_title="a/b 直播")
-    twrec.finalize_job(cfg, path, load(path))
+    twrec.jobs.finalize_job(cfg, path, load(path))
     job = load(path)
     assert job["identifier"] == "foo_a_b___"
     assert job["file"] == "a_b 直播.ts"
@@ -90,7 +92,7 @@ def test_templates_and_sanitizing(make_cfg, make_job):
 def test_reconnect_continues_the_previous_item(make_cfg, make_job):
     cfg = make_cfg()
     path = make_job(cfg, item="foo-2026-01-01")
-    twrec.finalize_job(cfg, path, load(path))
+    twrec.jobs.finalize_job(cfg, path, load(path))
     assert load(path)["identifier"] == "foo-2026-01-01"
 
 
@@ -99,7 +101,7 @@ def test_existing_file_is_never_overwritten(make_cfg, make_job):
     path = make_job(cfg)
     other = path.parent / "foo-2026-01-02.ts"
     other.write_bytes(b"other")
-    twrec.finalize_job(cfg, path, load(path))
+    twrec.jobs.finalize_job(cfg, path, load(path))
     assert other.read_bytes() == b"other"
     assert load(path)["file"] == "foo-2026-01-02_2.ts"
     assert (path.parent / "foo-2026-01-02_2.ts").read_bytes() == MEDIA
@@ -119,11 +121,11 @@ def test_bad_template_changes_nothing_and_recovers_once_fixed(make_cfg, make_job
     before = load(path)
     for _ in range(2):
         with pytest.raises(KeyError):
-            twrec.prepare_job(cfg, path, load(path))
+            twrec.jobs.prepare_job(cfg, path, load(path))
     assert load(path) == before
     assert media_names(path.parent) == ["rec_1.ts"]
 
-    media = twrec.prepare_job(make_cfg(), path, load(path))
+    media = twrec.jobs.prepare_job(make_cfg(), path, load(path))
     assert media.name == "foo-2026-01-02.ts"  # the failed attempts used up no part numbers
     assert media.read_bytes() == MEDIA
 
@@ -136,13 +138,13 @@ def test_finalize_survives_a_crash_at_any_point(make_cfg, make_job, n):
     with pytest.MonkeyPatch.context() as mp:
         crash_before(mp, n)
         with pytest.raises(Crash):
-            twrec.finalize_job(cfg, path, load(path))
+            twrec.jobs.finalize_job(cfg, path, load(path))
 
     # `twrec files` / `twrec delete` still see one recording that belongs to the job
-    entries = twrec.local_files(cfg)
+    entries = twrec.jobs.local_files(cfg)
     assert [(e["job_path"], e["status"]) for e in entries] == [(path, "recording")]
 
-    media = twrec.prepare_job(cfg, path, load(path))
+    media = twrec.jobs.prepare_job(cfg, path, load(path))
     job = load(path)
     assert media.read_bytes() == MEDIA
     assert media_names(path.parent) == [media.name] == [job["file"]]
@@ -157,22 +159,22 @@ def test_resumed_finalize_does_not_overwrite_a_file_that_appeared_meanwhile(make
     with pytest.MonkeyPatch.context() as mp:
         crash_before(mp, 2)  # planned, but not renamed yet
         with pytest.raises(Crash):
-            twrec.finalize_job(cfg, path, load(path))
+            twrec.jobs.finalize_job(cfg, path, load(path))
     other = path.parent / load(path)["pending"]["file"]
     other.write_bytes(b"other")
 
-    media = twrec.prepare_job(cfg, path, load(path))
+    media = twrec.jobs.prepare_job(cfg, path, load(path))
     assert other.read_bytes() == b"other"
     assert media != other and media.read_bytes() == MEDIA
 
 
-@pytest.mark.parametrize("suffix", twrec.MEDIA_SUFFIXES)
+@pytest.mark.parametrize("suffix", twrec.jobs.MEDIA_SUFFIXES)
 def test_finalize_avoids_names_used_with_another_suffix(make_cfg, make_job, suffix):
     cfg = make_cfg()
     path = make_job(cfg)
     other = path.parent / f"foo-2026-01-02{suffix}"
     other.write_bytes(b"other")
-    assert twrec.prepare_job(cfg, path, load(path)).name == "foo-2026-01-02_2.ts"
+    assert twrec.jobs.prepare_job(cfg, path, load(path)).name == "foo-2026-01-02_2.ts"
     assert other.read_bytes() == b"other"
 
 
@@ -181,7 +183,7 @@ def test_same_filename_in_different_items_keeps_both_recordings(make_cfg, make_j
     for i, date in enumerate(("2026-01-01", "2026-01-02")):
         path = make_job(cfg, f"rec_{i}", date=date)
         (path.parent / f"rec_{i}.ts").write_bytes(MEDIA + date.encode())
-        assert twrec.remux_only(cfg, path)
+        assert twrec.jobs.remux_only(cfg, path)
         media = path.parent / load(path)["file"]
         assert media.read_bytes() == MEDIA + date.encode()
     assert media_names(path.parent) == ["foo.mp4", "foo_2.mp4"]
@@ -194,15 +196,15 @@ def test_same_filename_in_different_items_keeps_both_recordings(make_cfg, make_j
 def test_remux_never_overwrites_another_mp4(make_cfg, make_job, ffmpeg, n):
     cfg = make_cfg("remux_mp4 = true")
     path = make_job(cfg)
-    twrec.finalize_job(cfg, path, load(path))
+    twrec.jobs.finalize_job(cfg, path, load(path))
     other = path.parent / "foo-2026-01-02.mp4"
     other.write_bytes(b"other")
     if n is not None:
         with pytest.MonkeyPatch.context() as mp:
             crash_before(mp, n)
             with pytest.raises(Crash):
-                twrec.remux_only(cfg, path)
-    assert twrec.remux_only(cfg, path)
+                twrec.jobs.remux_only(cfg, path)
+    assert twrec.jobs.remux_only(cfg, path)
     assert other.read_bytes() == b"other"
     job = load(path)
     assert job["file"] == "foo-2026-01-02_2.mp4"
@@ -213,14 +215,14 @@ def test_remux_never_overwrites_another_mp4(make_cfg, make_job, ffmpeg, n):
 def test_interrupted_remux_does_not_adopt_an_mp4_that_appeared_meanwhile(make_cfg, make_job, ffmpeg):
     cfg = make_cfg("remux_mp4 = true")
     path = make_job(cfg)
-    twrec.finalize_job(cfg, path, load(path))
+    twrec.jobs.finalize_job(cfg, path, load(path))
     with pytest.MonkeyPatch.context() as mp:
         crash_before(mp, 2)  # remux_to saved, but the mp4 is not in place yet
         with pytest.raises(Crash):
-            twrec.remux_only(cfg, path)
+            twrec.jobs.remux_only(cfg, path)
     other = path.parent / load(path)["remux_to"]
     other.write_bytes(b"other")
-    assert twrec.remux_only(cfg, path)
+    assert twrec.jobs.remux_only(cfg, path)
     assert other.read_bytes() == b"other"
     assert (path.parent / load(path)["file"]).read_bytes() == MEDIA
 
@@ -230,31 +232,31 @@ def test_interrupted_remux_does_not_adopt_an_mp4_that_appeared_meanwhile(make_cf
 def test_remux_survives_a_crash_at_any_point(make_cfg, make_job, ffmpeg, n):
     cfg = make_cfg("remux_mp4 = true")
     path = make_job(cfg)
-    twrec.finalize_job(cfg, path, load(path))
+    twrec.jobs.finalize_job(cfg, path, load(path))
     with pytest.MonkeyPatch.context() as mp:
         crash_before(mp, n)
         with pytest.raises(Crash):
-            twrec.remux_only(cfg, path)
+            twrec.jobs.remux_only(cfg, path)
     job = load(path)
     assert (path.parent / job["file"]).read_bytes() == MEDIA  # the job never points at a missing file
 
-    assert twrec.remux_only(cfg, path)
+    assert twrec.jobs.remux_only(cfg, path)
     job = load(path)
     assert media_names(path.parent) == ["foo-2026-01-02.mp4"] == [job["file"]]
     assert (path.parent / job["file"]).read_bytes() == MEDIA
     assert job["status"] == "ready" and not {"remuxed_from", "remux_to"} & set(job)
     assert ffmpeg.calls == (2 if n in (1, 2) else 1)  # a finished mp4 that is in place is not redone
-    assert not twrec.remux_only(cfg, path)  # nothing left to do
+    assert not twrec.jobs.remux_only(cfg, path)  # nothing left to do
 
 
 def test_failed_remux_keeps_the_ts_and_is_not_repeated(make_cfg, make_job, ffmpeg):
     cfg = make_cfg("remux_mp4 = true")
     path = make_job(cfg)
     ffmpeg.ok = False
-    assert twrec.remux_only(cfg, path)
+    assert twrec.jobs.remux_only(cfg, path)
     assert media_names(path.parent) == ["foo-2026-01-02.ts"]
     assert load(path)["status"] == "ready"
-    assert not twrec.remux_only(cfg, path)
+    assert not twrec.jobs.remux_only(cfg, path)
     assert ffmpeg.calls == 1
 
 
@@ -262,5 +264,5 @@ def test_job_without_media_is_removed(make_cfg, make_job):
     cfg = make_cfg()
     path = make_job(cfg)
     (path.parent / "rec_1.ts").unlink()
-    assert twrec.prepare_job(cfg, path, load(path)) is None
+    assert twrec.jobs.prepare_job(cfg, path, load(path)) is None
     assert not path.exists()

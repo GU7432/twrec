@@ -4,7 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
-import twrec
+import twrec.cli
+import twrec.config
 
 
 @pytest.mark.parametrize("line, expected", [
@@ -18,30 +19,30 @@ import twrec
     ("# foo", None),
 ])
 def test_parse_channel_line(line, expected):
-    assert twrec.parse_channel_line(line) == expected
+    assert twrec.config.parse_channel_line(line) == expected
 
 
 def test_first_line_wins_and_order_is_kept(tmp_path):
     path = tmp_path / "channels.txt"
     path.write_text("b no-upload\na\nB\n")
-    assert list(twrec.read_channel_opts(path).items()) == [("b", False), ("a", True)]
+    assert list(twrec.config.read_channel_opts(path).items()) == [("b", False), ("a", True)]
 
 
 def test_missing_channels_file(tmp_path):
     path = tmp_path / "channels.txt"
-    assert twrec.read_channels(path) == []
-    assert twrec.set_channel_upload(path, {"foo"}, False) == []
+    assert twrec.config.read_channels(path) == []
+    assert twrec.config.set_channel_upload(path, {"foo"}, False) == []
     assert not path.exists()
 
 
 def test_set_channel_upload_preserves_other_lines_and_comments(tmp_path):
     path = tmp_path / "channels.txt"
     path.write_text("# my list\n\nfoo  # friend\nhttps://twitch.tv/bar\n")
-    assert twrec.set_channel_upload(path, {"foo", "bar"}, False) == ["foo", "bar"]
+    assert twrec.config.set_channel_upload(path, {"foo", "bar"}, False) == ["foo", "bar"]
     assert path.read_text() == "# my list\n\nfoo no-upload  # friend\nhttps://twitch.tv/bar no-upload\n"
-    assert twrec.set_channel_upload(path, {"foo"}, False) == []
-    assert twrec.set_channel_upload(path, {"foo"}, True) == ["foo"]
-    assert twrec.read_channel_opts(path) == {"foo": True, "bar": False}
+    assert twrec.config.set_channel_upload(path, {"foo"}, False) == []
+    assert twrec.config.set_channel_upload(path, {"foo"}, True) == ["foo"]
+    assert twrec.config.read_channel_opts(path) == {"foo": True, "bar": False}
     assert "# friend" in path.read_text()
 
 
@@ -49,9 +50,9 @@ def test_add_and_rm_commands(make_cfg):
     cfg = make_cfg()
     cfg.channels_file.write_text("# keep\nfoo")  # no trailing newline
     args = SimpleNamespace(config=str(cfg.path), channels=["FOO", "twitch.tv/Bar", "bar"], no_upload=True)
-    twrec.cmd_add(args)
+    twrec.cli.cmd_add(args)
     assert cfg.channels_file.read_text() == "# keep\nfoo\nbar no-upload\n"
-    twrec.cmd_rm(SimpleNamespace(config=str(cfg.path), channels=["foo"]))
+    twrec.cli.cmd_rm(SimpleNamespace(config=str(cfg.path), channels=["foo"]))
     assert cfg.channels_file.read_text() == "# keep\nbar no-upload\n"
 
 

@@ -2,7 +2,7 @@
 
 English | [繁體中文](README_zh.md)
 
-Watch Twitch channels, record them when they go live, and upload the recordings to the Internet Archive automatically. Pure CLI, a single Python file (`src/twrec/__init__.py`).
+Watch Twitch channels, record them when they go live, and upload the recordings to the Internet Archive automatically. Pure CLI, written in Python (`src/twrec/`).
 
 - Live detection: batched Twitch GQL queries (approach taken from [biliup](https://github.com/biliup/biliup)), up to 30 channels per request
 - Recording: streamlink (with built-in Twitch ad filtering), optional segmenting
