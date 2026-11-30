@@ -597,9 +597,9 @@ def test_ffmpeg_inherits_the_job_lock(make_cfg, make_job, ffmpeg, monkeypatch):
 needs_ffmpeg = pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="needs ffmpeg")
 
 
-def make_ts(path, *args, seconds=4):
+def make_ts(path, *args, seconds=4, inputs=()):
     subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
-                    "testsrc=s=320x180:r=30", "-f", "lavfi", "-i", "sine", "-t", str(seconds), "-c:v", "mpeg4",
+                    "testsrc=s=320x180:r=30", "-f", "lavfi", "-i", "sine", *inputs, "-t", str(seconds), "-c:v", "mpeg4",
                     "-c:a", "aac", *args, str(path)], check=True)
     return path.read_bytes()
 
@@ -626,6 +626,67 @@ def test_real_ffmpeg_remuxes_normal_live_recordings(tmp_path, damage):
     tmp.write_bytes(tmp.read_bytes()[:-len(data) // 3])  # +faststart: the header still states the full length
     with pytest.raises(ValueError):
         twrec.jobs.check_remux(src, tmp)
+
+
+def mp4_boxes(data):
+    """The names of the top-level boxes. Fails unless they fill the file exactly."""
+    names, pos = [], 0
+    while pos < len(data):
+        size, name = int.from_bytes(data[pos:pos + 4], "big"), data[pos + 4:pos + 8]
+        if size == 1:
+            size = int.from_bytes(data[pos + 8:pos + 16], "big")
+        assert size >= 8 and pos + size <= len(data), f"invalid {name} box at {pos}, after {names}"
+        names.append(name)
+        pos += size
+    return names
+
+
+def crc32_mpeg(data):
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte << 24
+        for _ in range(8):
+            crc = (crc << 1 ^ (0x04C11DB7 if crc & 0x80000000 else 0)) & 0xFFFFFFFF
+    return crc.to_bytes(4, "big")
+
+
+def as_timed_id3(data):
+    """Turn the private data stream of a .ts by ffmpeg into timed_id3 by changing its entry in the PMT."""
+    descriptor = b"\x26\x0d\xff\xffID3 \xffID3 \x00\x0f"  # metadata in ID3 format
+    out = []
+    for i in range(0, len(data), 188):
+        p = data[i:i + 188]
+        if (p[1] & 0x5F, p[2]) == (0x50, 0x00):  # the PMT (PID 0x1000)
+            start = 5 + p[4]
+            end = start + 3 + ((p[start + 1] & 0x0F) << 8 | p[start + 2]) - 4  # where the CRC is
+            pos = start + 12 + ((p[start + 10] & 0x0F) << 8 | p[start + 11])
+            section = bytearray(p[start:pos])
+            while pos < end:
+                size = 5 + ((p[pos + 3] & 0x0F) << 8 | p[pos + 4])
+                if p[pos] == 0x06:  # private data -> metadata
+                    section += b"\x15" + p[pos + 1:pos + 3] + bytes([0xF0, len(descriptor)]) + descriptor
+                else:
+                    section += p[pos:pos + size]
+                pos += size
+            section[1:3] = (0xB000 | len(section) + 4 - 3).to_bytes(2, "big")
+            p = (p[:start] + section + crc32_mpeg(section)).ljust(188, b"\xff")
+            assert len(p) == 188
+        out.append(p)
+    return b"".join(out)
+
+
+@needs_ffmpeg
+def test_real_ffmpeg_leaves_out_timed_id3(tmp_path):
+    """Twitch's timed_id3 must not end up in the mp4, which would then be malformed."""
+    (tmp_path / "data").write_bytes(b"x" * 20000)
+    src = tmp_path / "rec.ts"
+    src.write_bytes(as_timed_id3(make_ts(
+        src, "-map", "0", "-map", "1", "-map", "2", "-c:d", "copy",
+        inputs=("-f", "data", "-i", str(tmp_path / "data")))))
+    probed = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0",
+                             str(src)], capture_output=True, text=True, check=True)
+    assert "timed_id3" in probed.stdout.split()
+    assert mp4_boxes(twrec.jobs.remux(src).read_bytes()) == [b"ftyp", b"moov", b"free", b"mdat"]
 
 
 # (ffmpeg options for the first and last part, for the middle part, whether the .ts must be kept)

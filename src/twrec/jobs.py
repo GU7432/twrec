@@ -345,7 +345,9 @@ def remux(src: Path, lock: int | None = None) -> Path:
     try:
         r = subprocess.run(
             ["ffmpeg", "-nostdin", "-y", "-loglevel", "warning", "-i", str(src),  # warning: for NEW_STREAM_RE
-             "-map", "0", "-c", "copy", "-movflags", "+faststart", str(tmp)],
+             # -dn: an mp4 cannot store Twitch's timed_id3 data. ffmpeg writes it anyway, but leaves it out of
+             # the mdat box's size, so the end of the video and audio is outside of that box
+             "-map", "0", "-dn", "-c", "copy", "-movflags", "+faststart", str(tmp)],
             capture_output=True, text=True, errors="replace", pass_fds=() if lock is None else (lock,),
         )
         check_exit("ffmpeg", r.returncode, r.stderr)
