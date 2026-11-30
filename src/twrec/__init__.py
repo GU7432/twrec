@@ -149,6 +149,23 @@ class Config:
         self.parts_file = self.base / "parts.json"
         self.items_file = self.base / "items.json"
         self.history_file = self.base / "history.jsonl"
+        self._check_templates()
+
+    def _check_templates(self) -> None:
+        """Reject bad templates up front; otherwise they only fail once something is being recorded."""
+        templates = [("identifier", self.ia_identifier), ("filename", self.ia_filename), ("title", self.ia_title)]
+        templates += [("subject", x) for x in self.ia_subject]
+        for k, val in self.ia_extra.items():
+            templates += [(f"extra_metadata.{k}", x) for x in (val if isinstance(val, list) else [val])]
+        # Optional values stay empty, as they can be in a real job
+        sample = name_vars({"login": "login", "date": "2026-01-01"})
+        for key, template in templates:
+            try:
+                str(template).format(**sample)
+            except (LookupError, ValueError, AttributeError, TypeError) as e:
+                sys.exit(f"Invalid template in {self.path}: [ia] {key} = {template!r} ({type(e).__name__}: {e}); "
+                         f"available variables: {', '.join(f'{{{v}}}' for v in sample)}; "
+                         "write {{ and }} for literal braces")
 
     def channels(self) -> list[str]:
         return read_channels(self.channels_file)
@@ -355,30 +372,35 @@ def job_identifier(cfg: Config, job: dict) -> str:
         r"[^A-Za-z0-9._-]", "_", cfg.ia_identifier.format(**name_vars(job)))[:100]
 
 
-def finalize_job(cfg: Config, job_path: Path, job: dict) -> None:
-    """For a finished recording: assign the item and part number, rename the file, write metadata, mark it ready."""
+def job_media(job_path: Path, job: dict) -> Path:
+    """The job's media file, also when finalize_job was interrupted between renaming it and updating the job."""
+    media = job_path.parent / job.get("file", "")
+    if "pending" in job and not media.exists():
+        return job_path.parent / job["pending"]["file"]
+    return media
+
+
+MEDIA_SUFFIXES = (".ts", ".mp4", ".mkv", ".flv")
+
+
+def free_path(want: Path, own: Path) -> Path:
+    """`want`, or the same with _2, _3, ... if another recording (any file but `own`) already uses
+    that name. All media suffixes count, since remuxing changes a recording's suffix.
+    Hold .parts.lock until the file is in place, so nothing else can pick the same name."""
+    path, n = want, 2
+    while any(p != own and p.exists()
+              for p in (path, *(path.with_name(path.stem + x) for x in MEDIA_SUFFIXES))):
+        path = want.with_name(f"{want.stem}_{n}{want.suffix}")
+        n += 1
+    return path
+
+
+def plan_finalize(cfg: Config, job: dict, suffix: str) -> dict:
+    """Assign the item and part number; returns the fields finalize_job adds to the job."""
+    # Expand every template before taking a part number: a bad one raises here, with nothing changed yet
     v = name_vars(job)
     ident = job_identifier(cfg, job)
     base = re.sub(r'[/\\\0]', "_", cfg.ia_filename.format(**v))
-    plock = try_lock(cfg.base / ".parts.lock", block=True)
-    try:
-        parts = json.loads(cfg.parts_file.read_text()) if cfg.parts_file.exists() else {}
-        part = parts.get(ident, 0) + 1
-        parts[ident] = part
-        write_json(cfg.parts_file, parts)
-    finally:
-        unlock(plock)
-    # A lone file without segmenting gets no suffix; with segmenting, or from the 2nd file in an item on, append -pN
-    stem = base if (part == 1 and not cfg.segment) else f"{base}-p{part}"
-
-    src = job_path.parent / job["file"]
-    dst = src.with_name(stem + src.suffix)
-    n = 2
-    while dst.exists() and dst != src:  # should never happen; just in case
-        dst = src.with_name(f"{stem}_{n}{src.suffix}")
-        n += 1
-    src.rename(dst)
-
     meta = {
         "mediatype": cfg.ia_mediatype,
         "title": cfg.ia_title.format(**v),
@@ -390,7 +412,38 @@ def finalize_job(cfg: Config, job_path: Path, job: dict) -> None:
         meta["collection"] = cfg.ia_collection
     for k, val in cfg.ia_extra.items():
         meta[k] = [str(x).format(**v) for x in val] if isinstance(val, list) else str(val).format(**v)
-    job.update(status="ready", file=dst.name, identifier=ident, part=part, metadata=meta)
+
+    plock = try_lock(cfg.base / ".parts.lock", block=True)
+    try:
+        parts = json.loads(cfg.parts_file.read_text()) if cfg.parts_file.exists() else {}
+        part = parts.get(ident, 0) + 1
+        parts[ident] = part
+        write_json(cfg.parts_file, parts)
+    finally:
+        unlock(plock)
+    # A lone file without segmenting gets no suffix; with segmenting, or from the 2nd file in an item on, append -pN
+    stem = base if (part == 1 and not cfg.segment) else f"{base}-p{part}"
+    return {"file": stem + suffix, "identifier": ident, "part": part, "metadata": meta}
+
+
+def finalize_job(cfg: Config, job_path: Path, job: dict) -> None:
+    """For a finished recording: assign the item and part number, rename the file, write metadata, mark it ready.
+
+    The planned fields are saved as "pending" before the rename, so if this is interrupted at any
+    point, calling it again carries on with the same part number instead of losing track of the file."""
+    src = job_path.parent / job["file"]
+    pending = job.get("pending") or plan_finalize(cfg, job, src.suffix)
+    if src.exists():  # otherwise an interrupted run already renamed it
+        plock = try_lock(cfg.base / ".parts.lock", block=True)
+        try:
+            # Taken if e.g. the filename template has no {date} and an older item has a file of this name
+            dst = free_path(src.with_name(pending["file"]), src)
+            job["pending"] = {**pending, "file": dst.name}
+            write_json(job_path, job)
+            src.rename(dst)
+        finally:
+            unlock(plock)
+    job.update(status="ready", **job.pop("pending"))
     write_json(job_path, job)
 
 
@@ -527,11 +580,11 @@ class Session(threading.Thread):
     def _new_segment(self, stream: dict) -> Segment:
         dur = self.cfg.segment + self.cfg.overlap if self.cfg.segment else 0
         seg = Segment(self.cfg, self.login, stream, self.w.twitch.auth_token, dur, self.item)
+        self.active.append(seg)  # first of all: streamlink is running now, so _abort must know about it
+        self.current = seg
         if self.item is None:
             self.item = {"identifier": job_identifier(self.cfg, seg.job), "date": seg.job["date"]}
         self._touch()
-        self.active.append(seg)
-        self.current = seg
         return seg
 
     def _finish(self, seg: Segment) -> None:
@@ -549,8 +602,19 @@ class Session(threading.Thread):
             self._run()
         except Exception:
             log.exception("[%s] Recording error", self.login)
+            self._abort()
         finally:
             self.w._rec_done(self)
+
+    def _abort(self) -> None:
+        """After an error: stop every streamlink of this session and finalize what it recorded. Otherwise
+        they would keep recording unnoticed (next to the watcher's next attempt) and their jobs stay locked."""
+        for s in list(self.active):
+            s.stop()
+        for t in self.finishers:
+            t.join()
+        for s in list(self.active):  # the ones no finisher took care of
+            self._finish(s)
 
     def _run(self) -> None:
         stream = self.stream
@@ -581,7 +645,7 @@ class Session(threading.Thread):
             old, seg = seg, self._new_segment(stream)
             t = threading.Thread(target=self._finish, args=(old,), daemon=True)
             t.start()
-            self.finishers.append(t)
+            self.finishers.append(t)  # only once started: _abort joins these
         if self.stop_ev.is_set():
             for s in list(self.active):
                 s.stop()
@@ -777,12 +841,16 @@ def maybe_derive(cfg: Config, force: bool = False) -> None:
                         msg or r.text[:200])
 
 
-def remux(src: Path) -> Path:
+def remux_tmp(src: Path) -> Path:
+    return src.with_name(src.stem + ".part.mp4")
+
+
+def remux(src: Path) -> Path | None:
+    """Remux src into remux_tmp(src) and return that, or None on failure. Leaves src alone."""
     if not shutil.which("ffmpeg"):
         log.warning("ffmpeg not found, skipping mp4 remux")
-        return src
-    dst = src.with_suffix(".mp4")
-    tmp = dst.with_name(dst.stem + ".part.mp4")
+        return None
+    tmp = remux_tmp(src)
     r = subprocess.run(
         ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(src),
          "-map", "0", "-c", "copy", "-movflags", "+faststart", str(tmp)],
@@ -791,10 +859,8 @@ def remux(src: Path) -> Path:
     if r.returncode != 0 or not tmp.exists() or tmp.stat().st_size == 0:
         log.warning("mp4 remux of %s failed, keeping the original .ts: %s", src.name, r.stderr.strip()[-300:])
         tmp.unlink(missing_ok=True)
-        return src
-    tmp.replace(dst)
-    src.unlink()
-    return dst
+        return None
+    return tmp
 
 
 def list_jobs(cfg: Config) -> list[tuple[Path, dict]]:
@@ -813,10 +879,45 @@ def needs_remux(cfg: Config, job: dict) -> bool:
     return cfg.remux_mp4 and f.endswith(".ts") and job.get("remux_skipped") != f
 
 
+def remux_job(cfg: Config, path: Path, job: dict, src: Path) -> Path:
+    """Remux src and point the job at the mp4 (or mark the remux as skipped). Returns the job's media
+    file; the original is left for prepare_job to delete.
+
+    "remux_to" is saved just before the finished temporary file is renamed to it. So if it is set and
+    the temporary file is gone, that rename was done and the mp4 is ours; any other existing mp4
+    belongs to another recording and must not be overwritten."""
+    status = job.get("status")
+    if status == "remuxing":  # an earlier remux was interrupted
+        status = "ready"
+    dst = path.parent / job["remux_to"] if "remux_to" in job else None
+    if dst is None or not dst.exists() or remux_tmp(src).exists():
+        dst = None
+        job.pop("remux_to", None)
+        job["status"] = "remuxing"
+        write_json(path, job)
+        if tmp := remux(src):
+            plock = try_lock(cfg.base / ".parts.lock", block=True)
+            try:
+                dst = free_path(src.with_suffix(".mp4"), src)
+                job["remux_to"] = dst.name
+                write_json(path, job)
+                tmp.replace(dst)
+            finally:
+                unlock(plock)
+    job.pop("remux_to", None)
+    if dst:
+        job.update(file=dst.name, remuxed_from=src.name)
+    else:
+        job["remux_skipped"] = src.name
+    job["status"] = status
+    write_json(path, job)
+    return dst or src
+
+
 def prepare_job(cfg: Config, path: Path, job: dict) -> Path | None:
     """With the job's lock held: finalize a leftover interrupted recording and remux it to mp4 if
     enabled. Returns the media file, or None if the job was removed."""
-    media = path.parent / job["file"]
+    media = job_media(path, job)
     if not media.exists():
         log.error("Job %s: file %s is missing, removing job", path.name, media.name)
         path.unlink()
@@ -829,14 +930,10 @@ def prepare_job(cfg: Config, path: Path, job: dict) -> Path | None:
         finalize_job(cfg, path, job)
         media = path.parent / job["file"]
     if needs_remux(cfg, job):
-        status = job.get("status")
-        job["status"] = "remuxing"
-        write_json(path, job)
-        media = remux(media)
-        job["file"] = media.name
-        if media.suffix == ".ts":
-            job["remux_skipped"] = media.name
-        job["status"] = status
+        media = remux_job(cfg, path, job, media)
+    if "remuxed_from" in job:  # the job points at the mp4 now, so the original can go (also after an interruption)
+        (path.parent / job["remuxed_from"]).unlink(missing_ok=True)
+        del job["remuxed_from"]
         write_json(path, job)
     return media
 
@@ -850,7 +947,7 @@ def remux_only(cfg: Config, path: Path) -> bool:
         if not path.exists():
             return False  # deleted (`twrec delete`) after it was listed
         job = json.loads(path.read_text("utf-8"))
-        if "identifier" in job and not needs_remux(cfg, job):
+        if "identifier" in job and "remuxed_from" not in job and not needs_remux(cfg, job):
             return False
         prepare_job(cfg, path, job)
         return True
@@ -858,8 +955,9 @@ def remux_only(cfg: Config, path: Path) -> bool:
         unlock(lock)
 
 
-def process_job(cfg: Config, path: Path, progress) -> bool:
-    """Process a single job. Returns True if anything was attempted (success or failure)."""
+def process_job(cfg: Config, path: Path, progress, retry: bool = False) -> bool:
+    """Process a single job; with retry, a failed one is retried even if its next try is not due yet.
+    Returns True if anything was attempted (success or failure)."""
     lock = try_lock(lock_path(path))
     if lock is None:
         return False  # still recording, or another process is uploading it
@@ -867,7 +965,7 @@ def process_job(cfg: Config, path: Path, progress) -> bool:
         if not path.exists():
             return False  # deleted (`twrec delete`) after it was listed
         job = json.loads(path.read_text("utf-8"))
-        if job.get("status") == "failed" and time.time() < job.get("next_try", 0):
+        if not retry and job.get("status") == "failed" and time.time() < job.get("next_try", 0):
             return False
         media = prepare_job(cfg, path, job)
         if media is None:
@@ -1459,7 +1557,6 @@ def cmd_ls(args) -> None:
         print(c if up else f"{c}  (no upload)")
 
 
-MEDIA_SUFFIXES = (".ts", ".mp4", ".mkv", ".flv")
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
@@ -1468,7 +1565,7 @@ def local_files(cfg: Config) -> list[dict]:
     channel, date and name. Each entry: login, path, job_path, job, date, identifier, size, status."""
     opts = read_channel_opts(cfg.channels_file)
     verify = {Path(k).resolve(): e for k, e in _verify_queue(cfg).items()} if cfg.verify_file.exists() else {}
-    jobs = {(p.parent / j.get("file", "")).resolve(): (p, j) for p, j in list_jobs(cfg)}
+    jobs = {job_media(p, j).resolve(): (p, j) for p, j in list_jobs(cfg)}
     media = {f.resolve() for f in cfg.output_dir.glob("*/*")
              if f.suffix in MEDIA_SUFFIXES and not f.name.endswith(".part.mp4") and f.is_file()}
     out = []
@@ -1699,10 +1796,8 @@ def cmd_upload(args) -> None:
     for path, job in list_jobs(cfg):
         if not opts.get(job.get("login"), True):
             continue  # uploads disabled for this channel
-        if args.retry and job.get("status") == "failed":
-            job["next_try"] = 0
-            write_json(path, job)
-        process_job(cfg, path, progress)
+        # Never write `job` back here: it was read without the lock, and the watcher may have finished it since
+        process_job(cfg, path, progress, retry=args.retry)
         print()
     maybe_derive(cfg, force=True)  # derive immediately for items with nothing still recording
     maybe_verify(cfg, check_now=True)
