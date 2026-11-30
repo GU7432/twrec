@@ -384,6 +384,10 @@ class Watcher:
 
     def worker(self) -> None:
         """Remuxes finished recordings and, where uploads are on, uploads them."""
+        def on_start(job, size):  # not any earlier: finalizing and remuxing change the file name
+            self.upload_state = {"file": job["file"], "sent": 0, "total": size,
+                                 "identifier": job["identifier"]}
+
         def progress(sent, total):
             if self.upload_state is not None:
                 self.upload_state.update(sent=sent, total=total)
@@ -407,10 +411,8 @@ class Watcher:
                     except Exception:
                         log.exception("Error while processing job %s", path.name)
                     continue
-                self.upload_state = {"file": job.get("file"), "sent": 0, "total": 0,
-                                     "identifier": job.get("identifier")}
                 try:
-                    did |= process_job(self.cfg, path, progress)
+                    did |= process_job(self.cfg, path, progress, on_start=on_start)
                 except Exception:
                     log.exception("Error while processing job %s", path.name)
                 finally:

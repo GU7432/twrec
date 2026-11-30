@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 import twrec.cli
+import twrec.ia
 import twrec.jobs
 import twrec.recorder
 import twrec.util
@@ -70,6 +71,55 @@ def test_current_upload_is_listed_once_after_uploads_are_turned_off(make_state, 
     assert "Uploading: rec_1.ts  50.0%" in out
     assert out.count("rec_1.ts") == 1
     assert "held locally (upload off): 0" in out
+
+
+@pytest.mark.parametrize("finalized", [True, False])  # False: left over from an interrupted recording
+def test_job_is_listed_exactly_once_while_remuxing_and_uploading(
+        make_cfg, make_job, capsys, monkeypatch, finalized):
+    cfg = make_cfg("remux_mp4 = true")
+    cfg.channels_file.write_text("foo\n")
+    path = make_job(cfg)
+    if finalized:
+        twrec.jobs.finalize_job(cfg, path, load(path))
+    for module in (twrec.cli, twrec.web):
+        monkeypatch.setattr(module, "watcher_pid", lambda cfg: 123)
+    watcher = twrec.recorder.Watcher(cfg, upload=True)
+    monkeypatch.setattr(watcher.stop_ev, "wait", lambda timeout: watcher.stop_ev.set())
+    seen = {}
+
+    def look(step):
+        watcher.write_state()
+        seen[step] = status_output(cfg, capsys), twrec.web.web_snapshot(cfg)
+
+    def remux(src):
+        look("remuxing")
+        tmp = twrec.jobs.remux_tmp(src)
+        tmp.write_bytes(src.read_bytes())
+        return tmp
+
+    def ia_upload(cfg, identifier, media, meta, progress, md5):
+        look("started")
+        size = media.stat().st_size
+        progress(size // 2, size)
+        look("uploading")
+
+    monkeypatch.setattr(twrec.jobs, "remux", remux)
+    monkeypatch.setattr(twrec.ia, "ia_upload", ia_upload)
+    watcher.worker()
+
+    out, page = seen["remuxing"]
+    assert "Uploading:" not in out and out.count("foo-2026-01-02.ts") == 1
+    assert page["upload"] is None and [j["status"] for j in page["queue"]] == ["remuxing"]
+
+    for step, percent in (("started", "0.0%"), ("uploading", "50.0%")):
+        out, page = seen[step]
+        assert f"Uploading: foo-2026-01-02.mp4  {percent}" in out
+        assert "archive.org/details/foo-2026-01-02\n" in out
+        assert out.count("foo-2026-01-02.mp4") == 1 and "Queued: 0," in out
+        # The page hides the queue entry whose file is the current upload's
+        assert [j["file"] for j in page["queue"]] == [page["upload"]["file"]] == ["foo-2026-01-02.mp4"]
+        assert page["upload"]["total"] > 0  # or the page would not show the upload either
+    assert watcher.upload_state is None and not path.exists()
 
 
 # ───────────── interrupted jobs ─────────────

@@ -210,8 +210,9 @@ def maybe_derive(cfg: Config, force: bool = False) -> None:
 # ───────────────────────── Upload queue ─────────────────────────
 
 
-def process_job(cfg: Config, path: Path, progress, retry: bool = False) -> bool:
+def process_job(cfg: Config, path: Path, progress, retry: bool = False, on_start=None) -> bool:
     """Process a single job; with retry, a failed one is retried even if its next try is not due yet.
+    on_start(job, size) is called right before uploading, when the job has its final file name and item.
     Returns True if anything was attempted (success or failure)."""
     lock = try_lock(lock_path(path))
     if lock is None:
@@ -231,6 +232,8 @@ def process_job(cfg: Config, path: Path, progress, retry: bool = False) -> bool:
             job["md5_of"] = [media.name, st.st_size, st.st_mtime_ns]
         job["status"] = "uploading"
         write_json(path, job)
+        if on_start:
+            on_start(job, st.st_size)
         log.info("Uploading %s -> https://archive.org/details/%s (%s, MD5 %s)",
                  media.name, job["identifier"], human(st.st_size), job["md5"])
         try:
