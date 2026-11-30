@@ -1,5 +1,6 @@
 """Recording sessions, run against a fake streamlink process."""
 
+import errno
 import os
 import signal
 import subprocess
@@ -210,3 +211,126 @@ def test_recording_is_left_alone_while_its_streamlink_outlives_twrec(make_cfg, t
         time.sleep(0.01)
     assert load(path)["status"] == "ready"
     assert media_names(path.parent) == ["foo-2026-01-02.ts"]
+
+
+@pytest.mark.parametrize("nohup", [False, True])
+def test_closing_the_terminal_stops_cleanly_unless_started_with_nohup(make_cfg, monkeypatch, nohup):
+    cfg = make_cfg()
+    watcher = twrec.recorder.Watcher(cfg, upload=False)
+    sigs = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    old = {s: signal.getsignal(s) for s in sigs}
+    stopped = []
+
+    def tick():
+        os.kill(os.getpid(), signal.SIGHUP)
+        time.sleep(0.01)
+        stopped.append(watcher.stop_ev.is_set())
+        watcher.stop_ev.set()
+        watcher.wake_ev.set()
+
+    monkeypatch.setattr(watcher, "_tick", tick)
+    try:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN if nohup else signal.SIG_DFL)
+        watcher.run()
+    finally:
+        for s, handler in old.items():
+            signal.signal(s, handler)
+    assert stopped == [not nohup]
+
+
+# ───────────── errors in the watcher ─────────────
+
+
+def run_ticks(watcher, monkeypatch, n):
+    """Run the watcher for n rounds of its main loop, without waiting or installing signal handlers."""
+    rounds = []
+
+    def wait(timeout):
+        rounds.append(timeout)
+        if len(rounds) == n:
+            watcher.stop_ev.set()
+
+    monkeypatch.setattr(signal, "signal", lambda *a: None)
+    monkeypatch.setattr(watcher.wake_ev, "wait", wait)
+    watcher.run()
+    assert len(rounds) == n
+
+
+def test_watcher_survives_a_full_disk(make_cfg, monkeypatch, caplog):
+    cfg = make_cfg()
+    watcher = twrec.recorder.Watcher(cfg, upload=False)
+    real, calls = twrec.recorder.write_json, []
+
+    def write_json(path, data, **kwargs):
+        calls.append(path)
+        if len(calls) <= 3:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real(path, data, **kwargs)
+
+    monkeypatch.setattr(twrec.recorder, "write_json", write_json)
+    run_ticks(watcher, monkeypatch, 5)
+    assert calls == [cfg.state_file] * 5
+    assert caplog.text.count("Failed to write state.json") == 1  # not on every attempt
+    assert not watcher.state_error
+
+
+def test_watcher_survives_an_unreadable_channel_list(make_cfg, monkeypatch):
+    cfg = make_cfg()
+    cfg.channels_file.write_text("foo\n")
+    watcher = twrec.recorder.Watcher(cfg, upload=False)
+    checks = []
+    monkeypatch.setattr(watcher.twitch, "check", lambda logins: checks.append(logins) or {})
+    real, calls = cfg.channels, []
+
+    def channels():
+        calls.append(1)
+        if 1 < len(calls) < 5:  # the first call is the log message at startup
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        return real()
+
+    monkeypatch.setattr(cfg, "channels", channels)
+    monkeypatch.setattr(cfg, "check_interval", 0)
+    run_ticks(watcher, monkeypatch, 4)
+    assert checks and checks[-1] == ["foo"]
+
+
+def test_worker_survives_an_unreadable_channel_list(make_cfg, make_job, monkeypatch):
+    cfg = make_cfg("remux_mp4 = true")
+    path = make_job(cfg)
+    cfg.channels_file.write_bytes(b"\xff\xfe")
+    watcher = twrec.recorder.Watcher(cfg, upload=False)
+    monkeypatch.setattr(twrec.jobs, "remux", lambda src, lock: None)
+    waits = []
+
+    def wait(timeout):
+        waits.append(load(path)["status"])
+        cfg.channels_file.write_text("foo\n")
+        if len(waits) == 2:
+            watcher.stop_ev.set()
+
+    monkeypatch.setattr(watcher.stop_ev, "wait", wait)
+    watcher.worker()
+    assert waits == ["recording", "ready"]  # untouched at first, then processed
+
+
+def test_channel_that_cannot_be_started_does_not_block_others(make_cfg, monkeypatch):
+    cfg = make_cfg()
+    cfg.channels_file.write_text("bad\ngood\n")
+    watcher = twrec.recorder.Watcher(cfg, upload=False)
+    monkeypatch.setattr(watcher.twitch, "check", lambda logins: {login: STREAM for login in logins})
+    broken = {"bad"}
+
+    class Session:
+        def __init__(self, watcher, login, stream):
+            self.login = login
+
+        def start(self):
+            if self.login in broken:
+                raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(twrec.recorder, "Session", Session)
+    watcher.check()
+    assert list(watcher.recs) == ["good"]
+    broken.clear()
+    watcher.check()  # tried again
+    assert set(watcher.recs) == {"good", "bad"}

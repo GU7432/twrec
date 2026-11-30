@@ -348,6 +348,7 @@ class Watcher:
         self.live: dict[str, dict | None] = {}
         self.upload_state: dict | None = None
         self.last_check = 0.0
+        self.state_error = False
         self.lock = threading.Lock()
 
     def _rec_done(self, rec: Session) -> None:
@@ -381,9 +382,13 @@ class Watcher:
                     continue
                 if time.time() < self.cooldown.get(login, 0):
                     continue
-                rec = Session(self, login, stream)
-                self.recs[login] = rec
-                rec.start()
+                try:  # one channel's problem must not keep the others from being recorded
+                    rec = Session(self, login, stream)
+                    rec.start()
+                except Exception:
+                    log.exception("[%s] Failed to start recording", login)
+                    continue
+                self.recs[login] = rec  # if it is done already, _rec_done is still waiting for self.lock
 
     def worker(self) -> None:
         """Remuxes finished recordings and, where uploads are on, uploads them."""
@@ -397,8 +402,13 @@ class Watcher:
 
         while not self.stop_ev.is_set():
             did = False
-            upload_opts = read_channel_opts(self.cfg.channels_file)
-            for path, job in list_jobs(self.cfg):
+            try:
+                upload_opts = read_channel_opts(self.cfg.channels_file)
+                jobs = list_jobs(self.cfg)
+            except Exception:  # e.g. channels.txt is unreadable: do not guess which channels may be uploaded
+                log.exception("Error while listing jobs; will retry")
+                jobs = []
+            for path, job in jobs:
                 if self.stop_ev.is_set():
                     break
                 if job.get("status") == "recording" and job.get("login") in self.recs:
@@ -458,6 +468,23 @@ class Watcher:
             "upload_enabled": self.upload, "channels": chans, "upload": self.upload_state,
         })
 
+    def _tick(self) -> None:
+        """One round of the main loop. Nothing that fails here may stop the recordings."""
+        if self.wake_ev.is_set() or time.time() - self.last_check >= self.cfg.check_interval:
+            self.wake_ev.clear()
+            self.last_check = time.time()
+            try:
+                self.check()
+            except Exception:
+                log.exception("Error while checking channels; will retry")
+        try:
+            self.write_state()
+            self.state_error = False
+        except Exception as e:  # e.g. the disk is full
+            if not self.state_error:  # this is tried every few seconds, so only log it once
+                log.warning("Failed to write state.json: %s; will keep trying", e)
+            self.state_error = True
+
     def run(self, web: str | None = None) -> None:
         cfg = self.cfg
         cfg.output_dir.mkdir(parents=True, exist_ok=True)
@@ -468,7 +495,9 @@ class Watcher:
             host, port = parse_listen(web)
             threading.Thread(target=serve_web, args=(cfg, host, port), daemon=True,
                              name="web").start()
-        for sig in (signal.SIGINT, signal.SIGTERM):
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):  # SIGHUP: the terminal was closed
+            if sig == signal.SIGHUP and signal.getsignal(sig) == signal.SIG_IGN:
+                continue  # started with nohup: keep running
             signal.signal(sig, lambda *_: (self.stop_ev.set(), self.wake_ev.set()))
         seg = (f"segments every {hms(cfg.segment)}, {cfg.overlap}s overlap" if cfg.segment
                else "no segmenting")
@@ -478,11 +507,7 @@ class Watcher:
             threading.Thread(target=self.worker, daemon=True, name="worker").start()
         try:
             while not self.stop_ev.is_set():
-                if self.wake_ev.is_set() or time.time() - self.last_check >= cfg.check_interval:
-                    self.wake_ev.clear()
-                    self.last_check = time.time()
-                    self.check()
-                self.write_state()
+                self._tick()
                 self.wake_ev.wait(5)  # wake immediately when a recording ends or a stop signal arrives
         finally:
             log.info("Stopping, waiting for recordings to finish...")
