@@ -179,6 +179,11 @@ def finalize_job(cfg: Config, job_path: Path, job: dict) -> None:
 # ───────────────────────── Remuxing ─────────────────────────
 
 
+# ffmpeg's warning about a stream (PID) that it only found after it had chosen what to copy. It drops
+# all of that stream. Before ffmpeg 7 or so: "New audio stream 0:2 at pos:..."; now: "... with index 2 at pos:..."
+NEW_STREAM_RE = re.compile(r"New \w+ stream .*at pos:.*")
+
+
 def remux_tmp(src: Path) -> Path:
     return src.with_name(src.stem + ".part.mp4")
 
@@ -208,7 +213,8 @@ def check_remux(src: Path, dst: Path) -> None:
 
     ffmpeg's exit status is not enough: it is 0 even if reading src failed half-way. Its -xerror and
     comparing durations are no use: lost packets and timestamp jumps (filtered ads) are normal in a
-    live .ts, and a truncated mp4 still states its full duration."""
+    live .ts, and a truncated mp4 still states its full duration.
+    This cannot see streams that start mid-file: ffprobe ignores them as well. remux() checks for those."""
     want, got = count_packets(src), count_packets(dst)
     if not want or want != got:
         raise ValueError(f"packets do not match: {dict(want)} in {src.name}, {dict(got)} in the mp4")
@@ -224,13 +230,15 @@ def remux(src: Path, lock: int | None = None) -> Path | None:
             return None
     tmp = remux_tmp(src)
     r = subprocess.run(
-        ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(src),
+        ["ffmpeg", "-nostdin", "-y", "-loglevel", "warning", "-i", str(src),  # warning: for NEW_STREAM_RE
          "-map", "0", "-c", "copy", "-movflags", "+faststart", str(tmp)],
         capture_output=True, text=True, pass_fds=() if lock is None else (lock,),
     )
     try:
         if r.returncode != 0:
             raise ValueError(r.stderr.strip()[-300:])
+        if m := NEW_STREAM_RE.search(r.stderr):  # other warnings are normal, e.g. after a timestamp jump
+            raise ValueError(f"ffmpeg left out a stream that starts mid-file: {m[0]}")
         check_remux(src, tmp)
     except (OSError, ValueError, LookupError) as e:
         log.warning("mp4 remux of %s failed, keeping the original .ts: %s", src.name, e)

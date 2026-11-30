@@ -7,7 +7,7 @@ Watch Twitch channels, record them when they go live, and upload the recordings 
 - Live detection: batched Twitch GQL queries (approach taken from [biliup](https://github.com/biliup/biliup)), up to 30 channels per request
 - Recording: streamlink (with built-in Twitch ad filtering), optional segmenting
 - Upload: talks to the IA S3 API directly; failures retry with exponential backoff and resume after a restart
-- Dependencies: `streamlink`; optional `ffmpeg` with `ffprobe` (lossless remux to mp4 after recording, also for channels with uploads off; the `.ts` is only deleted once the mp4 is known to be complete, otherwise the `.ts` is kept)
+- Dependencies: `streamlink`; optional `ffmpeg` with `ffprobe` (lossless remux to mp4 after recording, also for channels with uploads off; the `.ts` is only deleted once the mp4 is known to be complete, otherwise the `.ts` is kept, e.g. if ffmpeg left out a video or audio stream that starts mid-file)
 
 ## Usage
 

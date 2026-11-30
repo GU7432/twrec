@@ -39,14 +39,14 @@ def crash_before(monkeypatch, n: int):
 def ffmpeg(monkeypatch):
     """Fake ffmpeg that copies its input (or only the first .keep bytes of it). Every byte counts
     as a packet."""
-    state = SimpleNamespace(ok=True, calls=0, keep=None, probe_ok=True, kwargs={})
+    state = SimpleNamespace(ok=True, calls=0, keep=None, probe_ok=True, stderr="", kwargs={})
 
     def run(cmd, **kwargs):
         state.calls += 1
         state.kwargs = kwargs
         if state.ok:
             Path(cmd[-1]).write_bytes(Path(cmd[cmd.index("-i") + 1]).read_bytes()[:state.keep])
-        return SimpleNamespace(returncode=0 if state.ok else 1, stderr="")
+        return SimpleNamespace(returncode=0 if state.ok else 1, stderr=state.stderr)
 
     def count_packets(path):
         if not state.probe_ok:
@@ -321,6 +321,22 @@ def test_ts_is_kept_if_the_mp4_cannot_be_checked(make_cfg, make_job, ffmpeg):
     assert_ts_kept(path)
 
 
+@pytest.mark.parametrize("warning, kept", [
+    ("[in#0/mpegts @ 0x55] New audio stream with index 2 at pos:15839376 and DTS:22.7s", True),
+    ("New video stream 0:2 at pos:15589524 and DTS:22.8s", True),  # older ffmpeg
+    ("[mp4 @ 0x55] Non-monotonic DTS; previous: 960512, current: 958885; changing to 960513.", False),
+])
+def test_ts_is_kept_only_if_ffmpeg_warns_about_a_new_stream(make_cfg, make_job, ffmpeg, warning, kept):
+    cfg = make_cfg("remux_mp4 = true")
+    path = make_job(cfg)
+    ffmpeg.stderr = f"some warning\n{warning}\nanother warning\n"
+    assert twrec.jobs.remux_only(cfg, path)
+    if kept:
+        assert_ts_kept(path)
+    else:
+        assert media_names(path.parent) == ["foo-2026-01-02.mp4"]
+
+
 def test_ts_is_kept_without_ffprobe(make_cfg, make_job, ffmpeg, monkeypatch):
     cfg = make_cfg("remux_mp4 = true")
     path = make_job(cfg)
@@ -370,18 +386,19 @@ def test_ffmpeg_inherits_the_job_lock(make_cfg, make_job, ffmpeg, monkeypatch):
 needs_ffmpeg = pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="needs ffmpeg")
 
 
+def make_ts(path, *args, seconds=4):
+    subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                    "testsrc=s=320x180:r=30", "-f", "lavfi", "-i", "sine", "-t", str(seconds), "-c:v", "mpeg4",
+                    "-c:a", "aac", *args, str(path)], check=True)
+    return path.read_bytes()
+
+
 @needs_ffmpeg
 @pytest.mark.parametrize("damage", ["none", "timestamp jump", "lost packets"])
 def test_real_ffmpeg_remuxes_normal_live_recordings(tmp_path, damage):
-    def make(name, *args):
-        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
-                        "testsrc=s=320x180:r=30", "-f", "lavfi", "-i", "sine", "-t", "4", "-c:v", "mpeg4",
-                        "-c:a", "aac", *args, str(tmp_path / name)], check=True)
-        return (tmp_path / name).read_bytes()
-
-    data = make("a.ts")
+    data = make_ts(tmp_path / "a.ts")
     if damage == "timestamp jump":
-        data += make("b.ts", "-output_ts_offset", "100")
+        data += make_ts(tmp_path / "b.ts", "-output_ts_offset", "100")
     elif damage == "lost packets":
         packets = [data[i:i + 188] for i in range(0, len(data), 188)]
         # Video (PID 0x100) and not the start of a frame. Not audio: ffmpeg itself refuses to copy broken AAC
@@ -398,6 +415,33 @@ def test_real_ffmpeg_remuxes_normal_live_recordings(tmp_path, damage):
     tmp.write_bytes(tmp.read_bytes()[:-len(data) // 3])  # +faststart: the header still states the full length
     with pytest.raises(ValueError):
         twrec.jobs.check_remux(src, tmp)
+
+
+# (ffmpeg options for the first and last part, for the middle part, whether the .ts must be kept)
+@needs_ffmpeg
+@pytest.mark.parametrize("ends, middle, kept", [
+    ([], [], False),
+    ([], ["-mpegts_start_pid", "0x200", "-mpegts_pmt_start_pid", "0x1100"], True),
+    ([], ["-streamid", "1:0x300"], True),
+    (["-an"], [], True),
+], ids=["no change", "new video and audio PIDs", "new audio PID", "audio only in the middle"])
+def test_real_ffmpeg_streams_that_start_mid_file(make_cfg, make_job, caplog, ends, middle, kept):
+    cfg = make_cfg("remux_mp4 = true")
+    path = make_job(cfg)
+    src = path.parent / load(path)["file"]
+    # ffmpeg looks for streams in about the first 5 MB or few seconds, and near the end of the file. The
+    # middle part must be out of its reach (4 s parts are too short), so each is 8 s, padded to 8 MB
+    data = b"".join(make_ts(path.parent / "part.tmp.ts", "-muxrate", "8M", "-output_ts_offset", str(8 * i), *args,
+                            seconds=8) for i, args in enumerate((ends, middle, ends)))
+    (path.parent / "part.tmp.ts").unlink()
+    src.write_bytes(data)
+    assert twrec.jobs.remux_only(cfg, path)
+    # Checked by its message: ffmpeg failing for another reason would not test this
+    assert ("ffmpeg left out a stream that starts mid-file" in caplog.text) == kept
+    (name,) = media_names(path.parent)
+    assert name == ("foo-2026-01-02.ts" if kept else "foo-2026-01-02.mp4")
+    if kept:
+        assert (path.parent / name).read_bytes() == data
 
 
 @needs_ffmpeg
