@@ -19,7 +19,16 @@ from .config import (
     set_channel_upload,
 )
 from .ia import ia_ready, maybe_derive, maybe_verify, process_job
-from .jobs import DATE_RE, _derive_queue, _verify_queue, delete_entry, list_jobs, local_files, watcher_pid
+from .jobs import (
+    DATE_RE,
+    _derive_queue,
+    _verify_queue,
+    delete_entry,
+    is_held,
+    list_jobs,
+    local_files,
+    watcher_pid,
+)
 from .recorder import Twitch, Watcher
 from .util import hms, human
 from .web import parse_listen, serve_web
@@ -217,10 +226,11 @@ def cmd_status(args) -> None:
         pct = 100 * up["sent"] / up["total"]
         print(f"Uploading: {up['file']}  {pct:.1f}%  ({human(up['sent'])} / {human(up['total'])})"
               f"  → archive.org/details/{up['identifier']}")
-    held = [j for _, j in jobs if j.get("status") != "recording"
-            and not opts.get(j.get("login"), True)]
-    waiting = [j for _, j in jobs if j.get("status") in ("ready", "remuxing", "uploading")
-               and not (up and j.get("file") == up.get("file")) and j not in held]
+    held = [j for _, j in jobs if is_held(j, opts.get(j.get("login"), True))]
+    active = [j for _, j in jobs if j.get("status") in ("ready", "remuxing", "uploading")
+              and not (up and j.get("file") == up.get("file")) and j not in held]
+    waiting = [j for j in active if opts.get(j.get("login"), True)]
+    finishing = [j for j in active if j not in waiting]  # uploads were turned off, but this step still finishes
     failed = [j for _, j in jobs if j.get("status") == "failed" and j not in held]
     print(f"Queued: {len(waiting)}, failed (will retry): {len(failed)}, held locally (upload off): {len(held)}")
     for j in waiting:
@@ -239,6 +249,8 @@ def cmd_status(args) -> None:
         mins = max(0, int((j.get("next_try", 0) - time.time()) / 60))
         print(f"  ✗ {j['file']}  failed {j.get('attempts')} time(s), retrying in {mins} min: "
               f"{str(j.get('error', ''))[:120]}")
+    for j in finishing:
+        print(f"  … {j['file']}  ({j['status']}; uploads off for {j.get('login')})")
     for j in held:
         print(f"  ‖ {j['file']}  (uploads off for {j.get('login')})")
 

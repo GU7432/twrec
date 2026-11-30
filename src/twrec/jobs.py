@@ -79,6 +79,12 @@ def list_jobs(cfg: Config) -> list[tuple[Path, dict]]:
     return out
 
 
+def is_held(job: dict, upload_on: bool) -> bool:
+    """Whether a job is kept locally because uploads are off for its channel. One that is being
+    remuxed or uploaded right now is not: turning uploads off does not stop that."""
+    return not upload_on and job.get("status") in ("ready", "failed")
+
+
 def job_identifier(cfg: Config, job: dict) -> str:
     # "item" is set when a recording continues the channel's previous item (see reconnect_window);
     # "identifier" itself is only set by finalize_job, which marks the recording as finished
@@ -253,6 +259,23 @@ def prepare_job(cfg: Config, path: Path, job: dict) -> Path | None:
     return media
 
 
+def reset_interrupted(path: Path) -> None:
+    """Mark a job as ready again if the process remuxing or uploading it died. Only needed with uploads
+    off; otherwise process_job picks the job up again anyway."""
+    lock = try_lock(lock_path(path))
+    if lock is None:
+        return  # really is being remuxed or uploaded
+    try:
+        if not path.exists():
+            return  # finished or deleted after it was listed
+        job = json.loads(path.read_text("utf-8"))
+        if job.get("status") in ("remuxing", "uploading"):
+            job["status"] = "ready"
+            write_json(path, job)
+    finally:
+        unlock(lock)
+
+
 def remux_only(cfg: Config, path: Path) -> bool:
     """Remux a finished recording without uploading it (uploads off). Returns True if anything was done."""
     lock = try_lock(lock_path(path))
@@ -299,7 +322,7 @@ def local_files(cfg: Config) -> list[dict]:
             status = job.get("status", "?")
             if not st:
                 status = "missing"
-            elif status in ("ready", "failed") and not opts.get(login, True):
+            elif is_held(job, opts.get(login, True)):
                 status = "held"  # uploads off for this channel
             elif status == "ready":
                 status = "queued"

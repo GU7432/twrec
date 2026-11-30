@@ -17,7 +17,7 @@ import requests
 
 from .config import Config, read_channel_opts
 from .ia import ia_ready, maybe_derive, maybe_verify, process_job
-from .jobs import finalize_job, job_identifier, list_jobs, lock_path, remux_only
+from .jobs import finalize_job, job_identifier, list_jobs, lock_path, remux_only, reset_interrupted
 from .util import hms, human, parse_time, try_lock, unlock, write_json
 from .web import parse_listen, serve_web
 
@@ -379,11 +379,13 @@ class Watcher:
                 if not (self.upload and upload_opts.get(job.get("login"), True)):
                     # uploads off (for this channel or this run): only remux and keep the file locally;
                     # it uploads once uploads are re-enabled
-                    if self.cfg.remux_mp4:
-                        try:
+                    try:
+                        if job.get("status") in ("remuxing", "uploading"):
+                            reset_interrupted(path)
+                        if self.cfg.remux_mp4:
                             did |= remux_only(self.cfg, path)
-                        except Exception:
-                            log.exception("Error while remuxing job %s", path.name)
+                    except Exception:
+                        log.exception("Error while processing job %s", path.name)
                     continue
                 self.upload_state = {"file": job.get("file"), "sent": 0, "total": 0,
                                      "identifier": job.get("identifier")}

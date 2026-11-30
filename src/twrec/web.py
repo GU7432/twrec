@@ -16,7 +16,7 @@ from importlib.resources import files
 from pathlib import Path
 
 from .config import Config, read_channel_opts
-from .jobs import _derive_queue, list_jobs, local_files, watcher_pid
+from .jobs import _derive_queue, is_held, list_jobs, local_files, watcher_pid
 from .util import fsize, parse_time, read_jsonl
 
 log = logging.getLogger("twrec")
@@ -77,7 +77,7 @@ def web_snapshot(cfg: Config) -> dict:
         if (h.get("identifier"), stem) in uploaded:
             h["upload"] = "uploaded"
         elif j:
-            h["upload"] = j.get("status") if opts.get(j.get("login"), True) else "held"
+            h["upload"] = "held" if is_held(j, opts.get(j.get("login"), True)) else j.get("status")
             h["error"] = str(j.get("error", ""))[:200] if j.get("status") == "failed" else ""
         else:
             h["upload"] = ""
@@ -98,7 +98,7 @@ def web_snapshot(cfg: Config) -> dict:
         "queue": [{"file": j.get("file"), "status": j.get("status"),
                    "identifier": j.get("identifier"), "attempts": j.get("attempts", 0),
                    "error": str(j.get("error", ""))[:200],
-                  "held": not opts.get(j.get("login"), True),
+                  "held": is_held(j, opts.get(j.get("login"), True)),
                    "next_try_in": max(0, j.get("next_try", 0) - now),
                    "size": fsize(p.parent / j.get("file", ""))}
                   for p, j in jobs if j.get("status") != "recording"],
