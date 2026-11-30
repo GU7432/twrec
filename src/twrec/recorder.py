@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 
@@ -130,7 +131,26 @@ class Segment:
         stem = f"rec_{login}_{now:%Y%m%d_%H%M%S_%f}"
         self.file = folder / f"{stem}.ts"
         self.job_path = folder / f"{stem}.job.json"
+        self.log = None
         self.lock = try_lock(lock_path(self.job_path))
+        try:
+            self._start(now, stream, token, duration, item)
+        except Exception:
+            # No Segment to finish(), so clean up here: the lock would be held until twrec exits
+            if self.log:
+                with suppress(OSError):  # closing flushes, which fails again if the disk is full
+                    self.log.close()
+            for p in (self.job_path, self.job_path.with_name(self.job_path.name + ".tmp"),  # .tmp: write_json
+                      lock_path(self.job_path)):
+                with suppress(OSError):
+                    p.unlink(missing_ok=True)
+            unlock(self.lock)
+            raise
+
+    def _start(self, now: datetime, stream: dict, token: str | None, duration: int,
+               item: dict | None) -> None:
+        """Write the job and start streamlink."""
+        cfg, login, folder = self.cfg, self.login, self.file.parent
         started = parse_time(stream["created_at"]) if stream["created_at"] else now
         self.job = {
             "status": "recording",

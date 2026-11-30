@@ -1,7 +1,9 @@
 """Recording sessions, run against a fake streamlink process."""
 
+import os
 import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -121,3 +123,34 @@ def test_stopping_a_session_saves_the_recording(make_cfg, make_session, segments
     session.join(timeout=10)
     assert not session.is_alive()
     assert_stopped_and_saved(cfg, session, done, segments[0])
+
+
+def test_streamlink_that_cannot_start_leaves_nothing_behind(make_cfg, make_session, monkeypatch, tmp_path):
+    cfg = make_cfg()
+    monkeypatch.setattr(twrec.recorder, "streamlink_bin", lambda: str(tmp_path / "missing"))
+    fds = len(os.listdir("/proc/self/fd"))
+    for _ in range(3):  # the watcher keeps retrying while the channel is live
+        session, done = make_session(cfg)
+        session.run()
+        assert done == [session] and not session.ok and session.active == []
+    assert [p.name for p in (cfg.output_dir / "foo").iterdir()] == ["streamlink.log"]
+    assert twrec.jobs.list_jobs(cfg) == []
+    assert len(os.listdir("/proc/self/fd")) == fds
+
+
+def test_job_that_cannot_be_written_leaves_nothing_behind(make_cfg, make_session, monkeypatch):
+    cfg = make_cfg()
+    real = Path.replace
+
+    def replace(self, target):
+        if self.name.endswith(".job.json.tmp"):
+            raise OSError("no space left")
+        return real(self, target)
+
+    monkeypatch.setattr(Path, "replace", replace)
+    fds = len(os.listdir("/proc/self/fd"))
+    session, done = make_session(cfg)
+    session.run()
+    assert done == [session] and not session.ok
+    assert list((cfg.output_dir / "foo").iterdir()) == []
+    assert len(os.listdir("/proc/self/fd")) == fds

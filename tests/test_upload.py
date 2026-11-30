@@ -1,6 +1,7 @@
 """Upload retries, the verify queue (MD5 check against IA) and deletion of local copies."""
 
 import hashlib
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -237,6 +238,63 @@ def test_verified_copy_is_kept_when_deletion_is_off(uploaded, clock, remote):
     twrec.ia.maybe_verify(cfg, check_now=True)
     assert media.exists()
     assert twrec.jobs._verify_queue(cfg) == {}
+
+
+@pytest.mark.parametrize("new", [b"new" * 50_000, b"n" * len(MEDIA)])  # the latter has the same size
+@pytest.mark.parametrize("verified_before", [False, True])
+def test_another_file_at_the_path_of_an_uploaded_one_is_not_deleted(
+        uploaded, clock, remote, new, verified_before):
+    cfg, path, media = uploaded()
+    if verified_before:
+        twrec.ia.maybe_verify(cfg, check_now=True)
+    media.unlink()
+    media.write_bytes(new)
+    clock.now += 3600
+    twrec.ia.maybe_verify(cfg, check_now=True)
+    assert media.read_bytes() == new
+    assert twrec.jobs._verify_queue(cfg) == {}
+
+
+@pytest.mark.parametrize("has_md5_of", [True, False])
+def test_uploaded_copy_with_a_different_mtime_is_still_deleted(uploaded, clock, remote, has_md5_of):
+    cfg, path, media = uploaded("keep_hours = 0")
+    if not has_md5_of:
+        twrec.jobs._verify_queue(cfg, lambda q: q[str(media)]["job"].pop("md5_of"))
+    os.utime(media, (1, 1))
+    twrec.ia.maybe_verify(cfg, check_now=True)
+    assert not media.exists()
+    assert twrec.jobs._verify_queue(cfg) == {}
+
+
+def test_uploaded_copy_removed_by_hand_is_dropped_from_the_queue(uploaded, clock, remote):
+    cfg, path, media = uploaded("keep_hours = 0")
+    media.unlink()
+    twrec.ia.maybe_verify(cfg, check_now=True)
+    assert twrec.jobs._verify_queue(cfg) == {}
+
+
+def test_md5_mismatch_does_not_upload_another_file_at_the_same_path(uploaded, clock, remote):
+    cfg, path, media = uploaded()
+    media.unlink()
+    media.write_bytes(b"new")
+    remote.md5 = "0" * 32
+    twrec.ia.maybe_verify(cfg, check_now=True)
+    assert media.read_bytes() == b"new"
+    assert not path.exists()
+    assert twrec.jobs._verify_queue(cfg) == {}
+
+
+def test_new_recording_avoids_the_path_of_a_removed_upload(uploaded, make_job, clock, remote):
+    cfg, path, media = uploaded()
+    media.unlink()
+    cfg.parts_file.unlink()  # so the next recording gets the same part number, and so the same name
+    path = make_job(cfg, "rec_2")
+    new = twrec.jobs.prepare_job(cfg, path, load(path))
+    assert new.name == "foo-2026-01-02_2.ts"
+
+    clock.now += 3600
+    twrec.ia.maybe_verify(cfg, check_now=True)
+    assert new.read_bytes() == MEDIA  # same content, but it was never uploaded itself
 
 
 @pytest.mark.parametrize("files, expected", [

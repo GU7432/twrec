@@ -117,6 +117,17 @@ def ia_remote_md5(identifier: str, name: str) -> str | None:
     return ""
 
 
+def is_uploaded_copy(media: Path, e: dict) -> bool:
+    """Whether media still is the file that verify entry e was made for. If that one was removed by
+    hand, another recording may be using its path now. The MD5 is only computed if size or mtime differ."""
+    try:
+        st = media.stat()
+        return (e["job"].get("md5_of") == [media.name, st.st_size, st.st_mtime_ns]
+                or file_md5(media) == e["md5"])
+    except FileNotFoundError:
+        return False
+
+
 def maybe_verify(cfg: Config, check_now: bool = False) -> None:
     """Compare each uploaded file's MD5 with what IA lists. Re-queue the upload on a mismatch;
     once verified, delete the local file after keep_hours (if delete_after_upload)."""
@@ -138,7 +149,9 @@ def maybe_verify(cfg: Config, check_now: bool = False) -> None:
                 log.error("MD5 mismatch for %s/%s (local %s, IA %s)", e["identifier"], e["file"],
                           e["md5"], remote)
                 job_path = Path(e["job_path"])
-                if media.exists() and not job_path.exists():
+                if not is_uploaded_copy(media, e):
+                    log.warning("Not re-uploading %s: the uploaded file was removed or replaced", media.name)
+                elif not job_path.exists():
                     write_json(job_path, {**e["job"], "status": "ready", "attempts": 0,
                                           "error": f"MD5 mismatch on IA ({remote}), re-uploading"})
                     log.info("Re-queued %s for upload", media.name)
@@ -151,8 +164,11 @@ def maybe_verify(cfg: Config, check_now: bool = False) -> None:
                 continue
             _verify_queue(cfg, lambda q: q.__setitem__(key, e))
         if cfg.ia_delete and now >= e["uploaded"] + cfg.ia_keep_hours * 3600:
-            media.unlink(missing_ok=True)
-            log.info("Deleted local copy (verified, kept %g h): %s", cfg.ia_keep_hours, media.name)
+            if is_uploaded_copy(media, e):
+                media.unlink(missing_ok=True)
+                log.info("Deleted local copy (verified, kept %g h): %s", cfg.ia_keep_hours, media.name)
+            elif media.exists():
+                log.warning("Not deleting %s: it is not the file that was uploaded", media.name)
             _verify_queue(cfg, lambda q: q.pop(key, None))
 
 

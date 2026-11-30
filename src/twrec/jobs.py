@@ -105,12 +105,17 @@ def job_media(job_path: Path, job: dict) -> Path:
 MEDIA_SUFFIXES = (".ts", ".mp4", ".mkv", ".flv")
 
 
-def free_path(want: Path, own: Path) -> Path:
+def free_path(cfg: Config, want: Path, own: Path) -> Path:
     """`want`, or the same with _2, _3, ... if another recording (any file but `own`) already uses
-    that name. All media suffixes count, since remuxing changes a recording's suffix.
+    that name, or verify.json still has it (even if that file is gone: it is deleted by path later).
+    All media suffixes count, since remuxing changes a recording's suffix.
     Hold .parts.lock until the file is in place, so nothing else can pick the same name."""
+    try:  # not _verify_queue: it takes .parts.lock, which the caller already holds
+        reserved = {Path(k).resolve() for k in json.loads(cfg.verify_file.read_text("utf-8"))}
+    except (OSError, ValueError):
+        reserved = set()  # must not keep a recording from being finalized; maybe_verify checks the file too
     path, n = want, 2
-    while any(p != own and p.exists()
+    while any(p != own and (p.exists() or p.resolve() in reserved)
               for p in (path, *(path.with_name(path.stem + x) for x in MEDIA_SUFFIXES))):
         path = want.with_name(f"{want.stem}_{n}{want.suffix}")
         n += 1
@@ -159,7 +164,7 @@ def finalize_job(cfg: Config, job_path: Path, job: dict) -> None:
         plock = try_lock(cfg.base / ".parts.lock", block=True)
         try:
             # Taken if e.g. the filename template has no {date} and an older item has a file of this name
-            dst = free_path(src.with_name(pending["file"]), src)
+            dst = free_path(cfg, src.with_name(pending["file"]), src)
             job["pending"] = {**pending, "file": dst.name}
             write_json(job_path, job)
             src.rename(dst)
@@ -219,7 +224,7 @@ def remux_job(cfg: Config, path: Path, job: dict, src: Path) -> Path:
         if tmp := remux(src):
             plock = try_lock(cfg.base / ".parts.lock", block=True)
             try:
-                dst = free_path(src.with_suffix(".mp4"), src)
+                dst = free_path(cfg, src.with_suffix(".mp4"), src)
                 job["remux_to"] = dst.name
                 write_json(path, job)
                 tmp.replace(dst)

@@ -178,6 +178,32 @@ def test_finalize_avoids_names_used_with_another_suffix(make_cfg, make_job, suff
     assert other.read_bytes() == b"other"
 
 
+@pytest.mark.parametrize("suffix", twrec.jobs.MEDIA_SUFFIXES)
+def test_finalize_avoids_names_still_in_the_verify_queue(make_cfg, make_job, suffix):
+    cfg = make_cfg()
+    path = make_job(cfg)
+    gone = path.parent / f"foo-2026-01-02{suffix}"
+    twrec.jobs._verify_queue(cfg, lambda q: q.__setitem__(str(gone), {}))
+    assert twrec.jobs.prepare_job(cfg, path, load(path)).name == "foo-2026-01-02_2.ts"
+
+
+def test_remux_avoids_names_still_in_the_verify_queue(make_cfg, make_job, ffmpeg):
+    cfg = make_cfg("remux_mp4 = true")
+    path = make_job(cfg)
+    twrec.jobs.finalize_job(cfg, path, load(path))
+    gone = path.parent / "foo-2026-01-02.mp4"
+    twrec.jobs._verify_queue(cfg, lambda q: q.__setitem__(str(gone), {}))
+    assert twrec.jobs.remux_only(cfg, path)
+    assert load(path)["file"] == "foo-2026-01-02_2.mp4"
+
+
+def test_unreadable_verify_queue_does_not_block_finalizing(make_cfg, make_job):
+    cfg = make_cfg()
+    path = make_job(cfg)
+    cfg.verify_file.write_text("{broken")
+    assert twrec.jobs.prepare_job(cfg, path, load(path)).name == "foo-2026-01-02.ts"
+
+
 def test_same_filename_in_different_items_keeps_both_recordings(make_cfg, make_job, ffmpeg):
     cfg = make_cfg("remux_mp4 = true", ia='filename = "{login}"')
     for i, date in enumerate(("2026-01-01", "2026-01-02")):
