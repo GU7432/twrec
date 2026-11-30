@@ -7,7 +7,7 @@ Twitch 直播監控錄製，錄完自動上傳 Internet Archive。純 CLI，以 
 - 開播檢測：Twitch GQL 批次查詢（做法取自 [biliup](https://github.com/biliup/biliup)），一次最多 30 個頻道
 - 錄製：streamlink（內建 Twitch 廣告過濾），可選擇分段
 - 上傳：直接打 IA S3 API；失敗會以指數退避重試，重啟後也會接續上傳
-- 依賴：`streamlink`；選用 `ffmpeg`（錄完後無損轉 mp4，沒開上傳的頻道也會轉）
+- 依賴：`streamlink`；選用 `ffmpeg`（含 `ffprobe`；錄完後無損轉 mp4，沒開上傳的頻道也會轉。確認 mp4 內容完整後才會刪除 `.ts`，否則保留 `.ts`）
 
 ## 使用
 

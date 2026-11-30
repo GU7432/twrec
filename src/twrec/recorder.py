@@ -466,7 +466,7 @@ class Watcher:
         write_json(self.cfg.state_file, {
             "pid": os.getpid(), "updated": time.time(), "last_check": self.last_check,
             "upload_enabled": self.upload, "channels": chans, "upload": self.upload_state,
-        })
+        }, sync=False)  # only for `twrec status`, and written every few seconds
 
     def _tick(self) -> None:
         """One round of the main loop. Nothing that fails here may stop the recordings."""

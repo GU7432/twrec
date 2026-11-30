@@ -37,18 +37,25 @@ def crash_before(monkeypatch, n: int):
 
 @pytest.fixture
 def ffmpeg(monkeypatch):
-    """Fake ffmpeg that copies its input."""
-    state = SimpleNamespace(ok=True, calls=0, kwargs={})
+    """Fake ffmpeg that copies its input (or only the first .keep bytes of it). Every byte counts
+    as a packet."""
+    state = SimpleNamespace(ok=True, calls=0, keep=None, probe_ok=True, kwargs={})
 
     def run(cmd, **kwargs):
         state.calls += 1
         state.kwargs = kwargs
         if state.ok:
-            Path(cmd[-1]).write_bytes(Path(cmd[cmd.index("-i") + 1]).read_bytes())
+            Path(cmd[-1]).write_bytes(Path(cmd[cmd.index("-i") + 1]).read_bytes()[:state.keep])
         return SimpleNamespace(returncode=0 if state.ok else 1, stderr="")
+
+    def count_packets(path):
+        if not state.probe_ok:
+            raise ValueError("ffprobe failed")
+        return {"video": path.stat().st_size}
 
     monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(twrec.jobs, "count_packets", count_packets)
     return state
 
 
@@ -290,6 +297,59 @@ def test_failed_remux_keeps_the_ts_and_is_not_repeated(make_cfg, make_job, ffmpe
     assert ffmpeg.calls == 1
 
 
+def assert_ts_kept(path):
+    assert media_names(path.parent) == ["foo-2026-01-02.ts"]  # and no .part.mp4
+    assert (path.parent / "foo-2026-01-02.ts").read_bytes() == MEDIA
+    job = load(path)
+    assert (job["status"], job["file"]) == ("ready", "foo-2026-01-02.ts")
+
+
+@pytest.mark.parametrize("keep", [0, 70_000, len(MEDIA) - 1])
+def test_incomplete_mp4_is_discarded_even_if_ffmpeg_reports_success(make_cfg, make_job, ffmpeg, keep):
+    cfg = make_cfg("remux_mp4 = true")
+    path = make_job(cfg)
+    ffmpeg.keep = keep
+    assert twrec.jobs.remux_only(cfg, path)
+    assert_ts_kept(path)
+
+
+def test_ts_is_kept_if_the_mp4_cannot_be_checked(make_cfg, make_job, ffmpeg):
+    cfg = make_cfg("remux_mp4 = true")
+    path = make_job(cfg)
+    ffmpeg.probe_ok = False
+    assert twrec.jobs.remux_only(cfg, path)
+    assert_ts_kept(path)
+
+
+def test_ts_is_kept_without_ffprobe(make_cfg, make_job, ffmpeg, monkeypatch):
+    cfg = make_cfg("remux_mp4 = true")
+    path = make_job(cfg)
+    monkeypatch.setattr(shutil, "which", lambda name: None if name == "ffprobe" else f"/usr/bin/{name}")
+    assert twrec.jobs.remux_only(cfg, path)
+    assert_ts_kept(path)
+    assert ffmpeg.calls == 0
+
+
+def test_ts_is_deleted_only_after_the_mp4_and_the_renames_are_on_disk(make_cfg, make_job, ffmpeg, monkeypatch):
+    cfg = make_cfg("remux_mp4 = true")
+    path = make_job(cfg)
+    events = []
+    real_fsync, real_unlink = twrec.jobs.fsync_path, Path.unlink
+
+    def fsync(p):
+        events.append(("fsync", p.name))
+        real_fsync(p)
+
+    def unlink(self, missing_ok=False):
+        events.append(("unlink", self.name))
+        real_unlink(self, missing_ok)
+
+    monkeypatch.setattr(twrec.jobs, "fsync_path", fsync)
+    monkeypatch.setattr(Path, "unlink", unlink)
+    assert twrec.jobs.remux_only(cfg, path)
+    assert events == [("fsync", "foo-2026-01-02.part.mp4"), ("fsync", "foo"), ("unlink", "foo-2026-01-02.ts")]
+
+
 def test_ffmpeg_inherits_the_job_lock(make_cfg, make_job, ffmpeg, monkeypatch):
     cfg = make_cfg("remux_mp4 = true")
     path = make_job(cfg)
@@ -305,6 +365,66 @@ def test_ffmpeg_inherits_the_job_lock(make_cfg, make_job, ffmpeg, monkeypatch):
     monkeypatch.setattr(twrec.jobs, "try_lock", try_lock)
     assert twrec.jobs.remux_only(cfg, path)
     assert ffmpeg.kwargs["pass_fds"] == tuple(fds)
+
+
+needs_ffmpeg = pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="needs ffmpeg")
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("damage", ["none", "timestamp jump", "lost packets"])
+def test_real_ffmpeg_remuxes_normal_live_recordings(tmp_path, damage):
+    def make(name, *args):
+        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                        "testsrc=s=320x180:r=30", "-f", "lavfi", "-i", "sine", "-t", "4", "-c:v", "mpeg4",
+                        "-c:a", "aac", *args, str(tmp_path / name)], check=True)
+        return (tmp_path / name).read_bytes()
+
+    data = make("a.ts")
+    if damage == "timestamp jump":
+        data += make("b.ts", "-output_ts_offset", "100")
+    elif damage == "lost packets":
+        packets = [data[i:i + 188] for i in range(0, len(data), 188)]
+        # Video (PID 0x100) and not the start of a frame. Not audio: ffmpeg itself refuses to copy broken AAC
+        lose = [i for i, p in enumerate(packets) if (p[1] & 0x5f, p[2]) == (0x01, 0x00)]
+        middle = len(lose) // 2
+        for i in reversed(lose[middle:middle + 3]):
+            del packets[i]
+        data = b"".join(packets)
+    src = tmp_path / "rec.ts"
+    src.write_bytes(data)
+    tmp = twrec.jobs.remux(src)
+    assert tmp and tmp.stat().st_size > 0
+
+    tmp.write_bytes(tmp.read_bytes()[:-len(data) // 3])  # +faststart: the header still states the full length
+    with pytest.raises(ValueError):
+        twrec.jobs.check_remux(src, tmp)
+
+
+@needs_ffmpeg
+def test_read_error_is_not_taken_for_the_end_of_the_file(tmp_path, monkeypatch):
+    src = tmp_path / "rec.ts"
+    subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=s=320x180:r=30",
+                    "-t", "4", "-c:v", "mpeg4", str(src)], check=True)
+    assert twrec.jobs.count_packets(src) == {"video": 120}
+
+    class BadSector:
+        def __init__(self, *args):
+            self.f = open(*args)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.f.close()
+
+        def read(self, n):
+            if self.f.tell():
+                raise OSError(5, "Input/output error")
+            return self.f.read(src.stat().st_size // 2)
+
+    monkeypatch.setattr(twrec.jobs, "open", BadSector, raising=False)
+    with pytest.raises(OSError):
+        twrec.jobs.count_packets(src)
 
 
 # ───────────── processes that outlive twrec ─────────────

@@ -8,11 +8,12 @@ import re
 import shutil
 import subprocess
 import time
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
 from .config import Config, name_vars, read_channel_opts
-from .util import try_lock, unlock, write_json
+from .util import fsync_path, try_lock, unlock, write_json
 
 log = logging.getLogger("twrec")
 
@@ -182,20 +183,57 @@ def remux_tmp(src: Path) -> Path:
     return src.with_name(src.stem + ".part.mp4")
 
 
+def count_packets(path: Path) -> Counter:
+    """The number of video and audio packets in a file. Raises OSError if it cannot be read completely:
+    ffprobe treats a read error as the end of the file, so read it here and pipe it to ffprobe."""
+    with open(path, "rb") as f, subprocess.Popen(
+        ["ffprobe", "-v", "quiet", "-count_packets", "-show_entries", "stream=codec_type,nb_read_packets",
+         "-of", "json", "-i", "pipe:0"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ) as p:
+        shutil.copyfileobj(f, p.stdin, 1 << 20)
+        p.stdin.close()
+        out = p.stdout.read()
+    if p.returncode != 0:
+        raise ValueError(f"ffprobe failed on {path.name}")
+    counts = Counter()
+    for s in json.loads(out)["streams"]:
+        if s.get("codec_type") in ("video", "audio"):
+            counts[s["codec_type"]] += int(s.get("nb_read_packets", 0))
+    return counts
+
+
+def check_remux(src: Path, dst: Path) -> None:
+    """Raise OSError or ValueError unless dst has every packet of src, and is safely on disk.
+
+    ffmpeg's exit status is not enough: it is 0 even if reading src failed half-way. Its -xerror and
+    comparing durations are no use: lost packets and timestamp jumps (filtered ads) are normal in a
+    live .ts, and a truncated mp4 still states its full duration."""
+    want, got = count_packets(src), count_packets(dst)
+    if not want or want != got:
+        raise ValueError(f"packets do not match: {dict(want)} in {src.name}, {dict(got)} in the mp4")
+    fsync_path(dst)
+
+
 def remux(src: Path, lock: int | None = None) -> Path | None:
-    """Remux src into remux_tmp(src) and return that, or None on failure. Leaves src alone.
+    """Remux src into remux_tmp(src), check it and return it, or None on failure. Leaves src alone.
     lock is the job's lock, which ffmpeg inherits: if it outlives twrec, nothing else may write its output."""
-    if not shutil.which("ffmpeg"):
-        log.warning("ffmpeg not found, skipping mp4 remux")
-        return None
+    for tool in ("ffmpeg", "ffprobe"):
+        if not shutil.which(tool):
+            log.warning("%s not found, skipping mp4 remux", tool)
+            return None
     tmp = remux_tmp(src)
     r = subprocess.run(
         ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(src),
          "-map", "0", "-c", "copy", "-movflags", "+faststart", str(tmp)],
         capture_output=True, text=True, pass_fds=() if lock is None else (lock,),
     )
-    if r.returncode != 0 or not tmp.exists() or tmp.stat().st_size == 0:
-        log.warning("mp4 remux of %s failed, keeping the original .ts: %s", src.name, r.stderr.strip()[-300:])
+    try:
+        if r.returncode != 0:
+            raise ValueError(r.stderr.strip()[-300:])
+        check_remux(src, tmp)
+    except (OSError, ValueError, LookupError) as e:
+        log.warning("mp4 remux of %s failed, keeping the original .ts: %s", src.name, e)
         tmp.unlink(missing_ok=True)
         return None
     return tmp
@@ -260,6 +298,7 @@ def prepare_job(cfg: Config, path: Path, job: dict, lock: int | None = None) -> 
     if needs_remux(cfg, job):
         media = remux_job(cfg, path, job, media, lock)
     if "remuxed_from" in job:  # the job points at the mp4 now, so the original can go (also after an interruption)
+        fsync_path(path.parent)  # first make sure that a power failure cannot undo the mp4's or the job's rename
         (path.parent / job["remuxed_from"]).unlink(missing_ok=True)
         del job["remuxed_from"]
         write_json(path, job)

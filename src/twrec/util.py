@@ -9,9 +9,21 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
-def write_json(path: Path, data) -> None:
+def fsync_path(path: Path) -> None:
+    """Flush a file's data, or a directory's entries (renames, deletions), to disk."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_json(path: Path, data, sync: bool = True) -> None:
+    """Replace path atomically; with sync, a power failure cannot leave it empty either."""
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+    if sync:
+        fsync_path(tmp)
     tmp.replace(path)
 
 
