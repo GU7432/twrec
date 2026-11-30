@@ -20,5 +20,6 @@ uploaded.jsonl
 parts.json
 .parts.lock
 derive.json
+verify.json
 history.jsonl
 items.json
