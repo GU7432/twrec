@@ -22,6 +22,7 @@ log = logging.getLogger("twrec")
 IA_S3 = "https://s3.us.archive.org"
 IA_TASKS = "https://archive.org/services/tasks.php"
 IA_META = "https://archive.org/metadata"
+UPLOAD_TRIES = 6       # attempts per upload before the job fails and is retried later
 VERIFY_FIRST = 600     # first MD5 check against IA this long after upload (IA lists files once archived)
 VERIFY_RETRY = 1800    # re-check interval while IA does not list the file yet
 
@@ -78,7 +79,7 @@ def ia_upload(cfg: Config, identifier: str, media: Path, meta: dict, progress, m
     headers = ia_headers(cfg, meta, size)
     headers["Content-MD5"] = md5  # IA S3 rejects the upload if what it received does not match (as `ia upload --verify`)
     last = ""
-    for attempt in range(6):
+    for attempt in range(1, UPLOAD_TRIES + 1):
         try:
             with open(media, "rb") as f:
                 r = requests.put(url, data=_Reader(f, size, progress), headers=headers, timeout=(30, 600))
@@ -93,7 +94,9 @@ def ia_upload(cfg: Config, identifier: str, media: Path, meta: dict, progress, m
                     break  # auth/permission/bad-digest errors etc. — retrying right away will not help
         except requests.RequestException as e:
             last = repr(e)
-        wait = 30 * (attempt + 1)
+        if attempt == UPLOAD_TRIES:
+            break
+        wait = 30 * attempt
         log.warning("Upload of %s failed (%s), retrying in %ds", media.name, last, wait)
         time.sleep(wait)
     raise RuntimeError(last)

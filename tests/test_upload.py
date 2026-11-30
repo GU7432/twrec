@@ -161,10 +161,11 @@ def test_http_upload_retries_temporary_errors(put, clock):
     assert clock.sleeps == [30, 60, 90]
 
 
-def test_http_upload_gives_up_after_six_attempts(put):
+def test_http_upload_gives_up_after_six_attempts(put, clock):
     with pytest.raises(RuntimeError, match="HTTP 503"):
         put(response(503))
     assert put.calls == 6
+    assert clock.sleeps == [30, 60, 90, 120, 150]  # no wait after the last attempt
 
 
 def test_http_upload_does_not_retry_permission_errors(put):
