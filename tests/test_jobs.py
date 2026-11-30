@@ -1,7 +1,8 @@
-"""Finalizing (naming) and remuxing, including recovery after an interruption at any point."""
+"""Finalizing (naming), remuxing (including recovery after an interruption at any point) and `twrec resolve`."""
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -9,6 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
+import twrec.cli
+import twrec.ia
 import twrec.jobs
 import twrec.util
 from conftest import MEDIA, load, media_names
@@ -39,14 +42,14 @@ def crash_before(monkeypatch, n: int):
 def ffmpeg(monkeypatch):
     """Fake ffmpeg that copies its input (or only the first .keep bytes of it). Every byte counts
     as a packet."""
-    state = SimpleNamespace(ok=True, calls=0, keep=None, probe_ok=True, stderr="", kwargs={})
+    state = SimpleNamespace(ok=True, code=1, calls=0, keep=None, probe_ok=True, stderr="", kwargs={})
 
     def run(cmd, **kwargs):
         state.calls += 1
         state.kwargs = kwargs
         if state.ok:
             Path(cmd[-1]).write_bytes(Path(cmd[cmd.index("-i") + 1]).read_bytes()[:state.keep])
-        return SimpleNamespace(returncode=0 if state.ok else 1, stderr=state.stderr)
+        return SimpleNamespace(returncode=0 if state.ok else state.code, stderr=state.stderr)
 
     def count_packets(path):
         if not state.probe_ok:
@@ -291,8 +294,7 @@ def test_failed_remux_keeps_the_ts_and_is_not_repeated(make_cfg, make_job, ffmpe
     path = make_job(cfg)
     ffmpeg.ok = False
     assert twrec.jobs.remux_only(cfg, path)
-    assert media_names(path.parent) == ["foo-2026-01-02.ts"]
-    assert load(path)["status"] == "ready"
+    assert_ts_kept(path)
     assert not twrec.jobs.remux_only(cfg, path)
     assert ffmpeg.calls == 1
 
@@ -301,7 +303,8 @@ def assert_ts_kept(path):
     assert media_names(path.parent) == ["foo-2026-01-02.ts"]  # and no .part.mp4
     assert (path.parent / "foo-2026-01-02.ts").read_bytes() == MEDIA
     job = load(path)
-    assert (job["status"], job["file"]) == ("ready", "foo-2026-01-02.ts")
+    assert (job["status"], job["file"]) == ("attention", "foo-2026-01-02.ts")
+    assert job["error"] and "\n" not in job["error"]
 
 
 @pytest.mark.parametrize("keep", [0, 70_000, len(MEDIA) - 1])
@@ -343,7 +346,212 @@ def test_ts_is_kept_without_ffprobe(make_cfg, make_job, ffmpeg, monkeypatch):
     monkeypatch.setattr(shutil, "which", lambda name: None if name == "ffprobe" else f"/usr/bin/{name}")
     assert twrec.jobs.remux_only(cfg, path)
     assert_ts_kept(path)
+    assert load(path)["error"] == "ffprobe not found"
     assert ffmpeg.calls == 0
+
+
+@pytest.mark.parametrize("remux_mp4", ["true", "false"])  # turning it off later is not a decision about this file
+def test_file_that_needs_attention_is_left_alone(make_cfg, make_job, ffmpeg, monkeypatch, remux_mp4):
+    path = make_job(make_cfg("remux_mp4 = true"))
+    ffmpeg.ok = False
+    uploads = []
+    monkeypatch.setattr(twrec.ia, "ia_upload", lambda *a: uploads.append(a))
+    assert twrec.ia.process_job(make_cfg("remux_mp4 = true"), path, lambda *a: None)  # the remux fails here
+    assert_ts_kept(path)
+    before = path.read_bytes()
+    cfg = make_cfg(f"remux_mp4 = {remux_mp4}")
+    for retry in (False, True):
+        assert not twrec.ia.process_job(cfg, path, lambda *a: None, retry=retry)
+    assert not twrec.jobs.remux_only(cfg, path)
+    twrec.jobs.reset_interrupted(path)
+    assert path.read_bytes() == before
+    assert uploads == [] and ffmpeg.calls == 1
+
+
+@pytest.mark.parametrize("status", ["ready", "failed", "uploading"])
+def test_ts_whose_remux_failed_in_an_older_version_is_not_uploaded(make_cfg, make_job, ffmpeg, status):
+    cfg = make_cfg("remux_mp4 = true")
+    path = make_job(cfg)
+    twrec.jobs.finalize_job(cfg, path, load(path))
+    twrec.util.write_json(path, {**load(path), "status": status, "remux_skipped": "foo-2026-01-02.ts"})
+    assert twrec.ia.process_job(cfg, path, lambda *a: None)
+    assert_ts_kept(path)
+    assert "remux_skipped" not in load(path) and ffmpeg.calls == 0
+
+
+@pytest.mark.parametrize("code", [255, -2, -15, -1])  # what ffmpeg or ffprobe exit with when told to stop
+def test_stopping_twrec_during_a_remux_does_not_need_attention(make_cfg, make_job, ffmpeg, code):
+    cfg = make_cfg("remux_mp4 = true")
+    path = make_job(cfg)
+    ffmpeg.ok, ffmpeg.code = False, code
+    assert twrec.ia.process_job(cfg, path, lambda *a: None)  # would fail if it tried to upload the .ts
+    assert load(path)["status"] == "ready" and media_names(path.parent) == ["foo-2026-01-02.ts"]
+    ffmpeg.ok = True
+    assert twrec.jobs.remux_only(cfg, path)
+    assert media_names(path.parent) == ["foo-2026-01-02.mp4"]
+    assert "interrupted" not in load(path)
+
+
+def test_remux_is_not_interrupted_forever(make_cfg, make_job, ffmpeg):
+    cfg = make_cfg("remux_mp4 = true")
+    path = make_job(cfg)
+    ffmpeg.ok, ffmpeg.code = False, 255
+    while twrec.jobs.remux_only(cfg, path):
+        assert ffmpeg.calls < 10
+    assert ffmpeg.calls == twrec.jobs.MAX_INTERRUPTED
+    assert_ts_kept(path)
+
+
+# ───────────── twrec resolve ─────────────
+
+
+@pytest.fixture
+def attention(make_cfg, make_job, ffmpeg):
+    """A recording whose remux failed; ffmpeg works again."""
+    cfg = make_cfg("remux_mp4 = true")
+    path = make_job(cfg)
+    ffmpeg.ok = False
+    twrec.jobs.remux_only(cfg, path)
+    assert_ts_kept(path)
+    ffmpeg.ok = True
+    return cfg, path
+
+
+@pytest.fixture
+def replacement(tmp_path, monkeypatch):
+    monkeypatch.setattr(twrec.jobs, "check_replacement", lambda mp4: None)
+    mp4 = tmp_path / "fixed.mp4"
+    mp4.write_bytes(b"fixed")
+    return mp4
+
+
+def resolve(cfg, file="foo-2026-01-02", use=None, upload_ts=False):
+    twrec.cli.cmd_resolve(SimpleNamespace(config=str(cfg.path), file=file, use=use and str(use),
+                                          upload_ts=upload_ts, retry=not (use or upload_ts)))
+
+
+def assert_queued(path, file):
+    job = load(path)
+    assert (job["status"], job["file"], job["attempts"]) == ("ready", file, 0)
+    assert "error" not in job
+    assert job["identifier"] == "foo-2026-01-02" and job["metadata"]["title"]
+
+
+def test_resolve_retry(attention):
+    cfg, path = attention
+    resolve(cfg)
+    assert_queued(path, "foo-2026-01-02.mp4")
+    assert media_names(path.parent) == ["foo-2026-01-02.mp4"]
+
+
+def test_resolve_retry_that_fails_again_still_needs_attention(attention, ffmpeg):
+    cfg, path = attention
+    ffmpeg.ok, ffmpeg.stderr = False, "a new problem"
+    with pytest.raises(SystemExit, match="a new problem"):
+        resolve(cfg)
+    assert_ts_kept(path)
+    assert "a new problem" in load(path)["error"]
+
+
+def test_resolve_retry_never_queues_the_ts_if_remuxing_is_off(attention, make_cfg):
+    path = attention[1]
+    with pytest.raises(SystemExit, match="remux_mp4 is off"):
+        resolve(make_cfg("remux_mp4 = false"))
+    assert_ts_kept(path)
+
+
+def test_resolve_upload_ts(attention, ffmpeg, monkeypatch):
+    cfg, path = attention
+    resolve(cfg, file=str(path.parent / "foo-2026-01-02.ts"), upload_ts=True)
+    assert_queued(path, "foo-2026-01-02.ts")
+    calls, names = ffmpeg.calls, []
+    monkeypatch.setattr(twrec.ia, "ia_remote_files", lambda identifier: {})
+    monkeypatch.setattr(twrec.ia, "ia_upload", lambda *a: names.append(a[-1]))
+    assert not twrec.jobs.remux_only(cfg, path)
+    assert twrec.ia.process_job(cfg, path, lambda *a: None)
+    assert names == ["foo-2026-01-02.ts"] and ffmpeg.calls == calls
+    (entry,) = twrec.jobs._verify_queue(cfg).values()
+    assert entry["job"]["upload_ts"]  # so it is not remuxed if it must be uploaded again
+
+
+def test_resolve_use_copies_the_mp4_and_keeps_both_originals(attention, replacement, capsys):
+    cfg, path = attention
+    resolve(cfg, use=replacement)
+    assert_queued(path, "foo-2026-01-02.mp4")
+    assert media_names(path.parent) == ["foo-2026-01-02.mp4", "foo-2026-01-02.ts"]
+    assert (path.parent / "foo-2026-01-02.mp4").read_bytes() == replacement.read_bytes() == b"fixed"
+    assert (path.parent / "foo-2026-01-02.ts").read_bytes() == MEDIA
+    assert str(path.parent / "foo-2026-01-02.ts") in capsys.readouterr().out
+    assert not twrec.jobs.remux_only(cfg, path)  # and the .ts stays
+    assert [e["status"] for e in twrec.jobs.local_files(cfg)] == ["queued", "local only"]
+
+
+def test_resolve_use_works_if_the_mp4_is_already_in_place(attention, replacement):
+    cfg, path = attention
+    replacement.rename(path.parent / "foo-2026-01-02.mp4")
+    resolve(cfg, use=path.parent / "foo-2026-01-02.mp4")
+    assert_queued(path, "foo-2026-01-02.mp4")
+    assert media_names(path.parent) == ["foo-2026-01-02.mp4", "foo-2026-01-02.ts"]
+
+
+def test_resolve_use_never_replaces_another_file(attention, replacement):
+    cfg, path = attention
+    other = path.parent / "foo-2026-01-02.mp4"
+    other.write_bytes(b"other")
+    resolve(cfg, use=replacement)
+    assert_queued(path, "foo-2026-01-02_2.mp4")
+    assert other.read_bytes() == b"other"
+
+
+def test_resolve_use_refuses_another_recordings_file(attention, replacement, make_job):
+    cfg, path = attention
+    other = make_job(cfg, name="other", file="other.mp4", identifier="x", status="ready")
+    replacement.rename(other.parent / "other.mp4")
+    with pytest.raises(SystemExit, match="belongs to another recording"):
+        resolve(cfg, use=other.parent / "other.mp4")
+    assert load(path)["status"] == "attention"
+
+
+def test_resolve_use_that_cannot_be_copied_changes_nothing(attention, replacement, monkeypatch):
+    cfg, path = attention
+
+    def copyfile(src, dst):
+        Path(dst).write_bytes(b"fi")
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(shutil, "copyfile", copyfile)
+    with pytest.raises(SystemExit, match="No space left"):
+        resolve(cfg, use=replacement)
+    assert_ts_kept(path)
+
+
+def test_resolve_only_touches_jobs_that_need_attention(attention, make_job):
+    cfg, path = attention
+    other = make_job(cfg, name="rec_2", status="ready", identifier="x")
+    with pytest.raises(SystemExit, match="No file that needs attention"):
+        resolve(cfg, file="rec_2", upload_ts=True)
+    with pytest.raises(ValueError, match="does not need attention"):  # resolved since it was listed
+        twrec.jobs.resolve_job(cfg, other, upload_ts=True)
+    assert "upload_ts" not in load(other)
+
+
+def test_resolve_leaves_a_busy_job_alone(attention):
+    cfg, path = attention
+    lock = twrec.util.try_lock(twrec.jobs.lock_path(path))
+    try:
+        with pytest.raises(SystemExit, match="busy"):
+            resolve(cfg, upload_ts=True)
+    finally:
+        twrec.util.unlock(lock)
+    assert_ts_kept(path)
+
+
+def test_resolve_asks_for_the_path_if_several_files_match(attention, make_job, ffmpeg):
+    cfg, path = attention
+    other = make_job(cfg, login="bar", file="foo-2026-01-02.ts", status="attention", identifier="x")
+    with pytest.raises(SystemExit, match="Several files match"):
+        resolve(cfg, upload_ts=True)
+    assert load(path)["status"] == load(other)["status"] == "attention"
 
 
 def test_ts_is_deleted_only_after_the_mp4_and_the_renames_are_on_disk(make_cfg, make_job, ffmpeg, monkeypatch):
@@ -442,6 +650,48 @@ def test_real_ffmpeg_streams_that_start_mid_file(make_cfg, make_job, caplog, end
     assert name == ("foo-2026-01-02.ts" if kept else "foo-2026-01-02.mp4")
     if kept:
         assert (path.parent / name).read_bytes() == data
+
+
+@needs_ffmpeg
+def test_check_replacement(tmp_path):
+    ts = tmp_path / "a.ts"
+    make_ts(ts, seconds=1)
+
+    def convert(name, *args):
+        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(ts), "-c", "copy", *args,
+                        str(tmp_path / name)], check=True)
+        return tmp_path / name
+
+    twrec.jobs.check_replacement(convert("plain.mp4"))  # no faststart, so it cannot be read from a pipe
+    twrec.jobs.check_replacement(convert("fast.mp4", "-movflags", "+faststart"))
+    ts.with_name("renamed.mp4").write_bytes(ts.read_bytes())
+    tmp_path.joinpath("junk.mp4").write_bytes(b"junk" * 1000)
+    for bad, error in ((convert("silent.mp4", "-an"), "both video and audio"),
+                       (tmp_path / "renamed.mp4", "not an mp4"),
+                       (tmp_path / "junk.mp4", "ffprobe failed"), (tmp_path / "missing.mp4", "ffprobe failed")):
+        with pytest.raises(ValueError, match=error):
+            twrec.jobs.check_replacement(bad)
+
+
+@needs_ffmpeg
+def test_stopped_ffprobe_is_an_interruption(tmp_path, monkeypatch):
+    src = tmp_path / "a.ts"
+    src.write_bytes(make_ts(src, seconds=1) * 20)
+    real, real_popen, procs = shutil.copyfileobj, subprocess.Popen, []
+
+    def popen(*args, **kwargs):
+        procs.append(real_popen(*args, **kwargs))
+        return procs[-1]
+
+    def copyfileobj(f, pipe, size):
+        procs[-1].send_signal(signal.SIGINT)
+        procs[-1].wait()
+        real(f, pipe, size)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(shutil, "copyfileobj", copyfileobj)
+    with pytest.raises(twrec.jobs.Interrupted):
+        twrec.jobs.count_packets(src)
 
 
 @needs_ffmpeg

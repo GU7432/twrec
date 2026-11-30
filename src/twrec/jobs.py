@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import shutil
+import signal
 import subprocess
 import time
 from collections import Counter
@@ -59,7 +60,8 @@ def watcher_pid(cfg: Config) -> int | None:
 # Each recorded segment has a <temp-name>.job.json sidecar that tracks its state:
 #   recording -> ready -> (remuxing ->) ready -> uploading -> deleted after a successful upload;
 #   remuxing also happens for channels/runs with uploads off, after which the job stays `ready`;
-#   on failure it becomes `failed` and a retry is scheduled.
+#   if the upload fails it becomes `failed` and a retry is scheduled;
+#   if the remux fails it becomes `attention`: nothing touches it until the user runs `twrec resolve`.
 # Each sidecar has a .lock (flock) held by the process currently recording/uploading it;
 # if that process dies, the lock is released automatically. The streamlink or ffmpeg working on the
 # file inherits the lock, so if it outlives twrec, the job stays locked until it is done too.
@@ -188,24 +190,71 @@ def remux_tmp(src: Path) -> Path:
     return src.with_name(src.stem + ".part.mp4")
 
 
-def count_packets(path: Path) -> Counter:
-    """The number of video and audio packets in a file. Raises OSError if it cannot be read completely:
-    ffprobe treats a read error as the end of the file, so read it here and pipe it to ffprobe."""
-    with open(path, "rb") as f, subprocess.Popen(
-        ["ffprobe", "-v", "quiet", "-count_packets", "-show_entries", "stream=codec_type,nb_read_packets",
-         "-of", "json", "-i", "pipe:0"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-    ) as p:
-        shutil.copyfileobj(f, p.stdin, 1 << 20)
-        p.stdin.close()
-        out = p.stdout.read()
-    if p.returncode != 0:
-        raise ValueError(f"ffprobe failed on {path.name}")
+class Interrupted(Exception):
+    """ffmpeg or ffprobe was told to stop, which says nothing about the recording."""
+
+
+MAX_INTERRUPTED = 3  # then it is treated as a failure, so that it cannot go on forever
+
+
+def check_exit(tool: str, returncode: int, stderr: str = "") -> None:
+    """Raise Interrupted or ValueError unless the tool succeeded. Ctrl+C and systemd send their signal
+    to every process of twrec; on SIGINT and SIGTERM, ffmpeg exits with 255."""
+    if returncode in (255, -signal.SIGINT, -signal.SIGTERM, -signal.SIGHUP):
+        raise Interrupted(f"{tool} was stopped")
+    if returncode != 0:
+        raise ValueError(f"{tool} failed ({returncode}): {stderr.strip()[-300:]}")
+
+
+def need_tools(*tools: str) -> None:
+    for tool in tools:
+        if not shutil.which(tool):
+            raise FileNotFoundError(f"{tool} not found")
+
+
+PROBE = ["ffprobe", "-v", "quiet", "-count_packets", "-show_entries",
+         "format=format_name:stream=codec_type,nb_read_packets", "-of", "json", "-i"]
+
+
+def parse_packets(probed: dict) -> Counter:
     counts = Counter()
-    for s in json.loads(out)["streams"]:
+    for s in probed["streams"]:
         if s.get("codec_type") in ("video", "audio"):
             counts[s["codec_type"]] += int(s.get("nb_read_packets", 0))
     return counts
+
+
+def count_packets(path: Path) -> Counter:
+    """The number of video and audio packets in a file. Raises OSError if it cannot be read completely:
+    ffprobe treats a read error as the end of the file, so read it here and pipe it to ffprobe."""
+    out = None
+    try:
+        with open(path, "rb") as f, subprocess.Popen(
+            [*PROBE, "pipe:0"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        ) as p:
+            shutil.copyfileobj(f, p.stdin, 1 << 20)
+            p.stdin.close()
+            out = p.stdout.read()
+    except BrokenPipeError:
+        pass  # ffprobe is gone: its exit status says why
+    check_exit("ffprobe", p.returncode)
+    if out is None:
+        raise ValueError(f"ffprobe did not read all of {path.name}")
+    return parse_packets(json.loads(out))
+
+
+def check_replacement(mp4: Path) -> None:
+    """Raise OSError or ValueError unless the user's own mp4 can be opened and has video and audio. Whether
+    it is complete is up to them. Not count_packets: most mp4s cannot be read from a pipe (no faststart)."""
+    need_tools("ffprobe")
+    r = subprocess.run([*PROBE, str(mp4.resolve())], capture_output=True, text=True)
+    check_exit("ffprobe", r.returncode)
+    probed = json.loads(r.stdout)
+    if "mp4" not in probed["format"]["format_name"].split(","):
+        raise ValueError(f"{mp4.name} is not an mp4")
+    counts = parse_packets(probed)
+    if not (counts["video"] and counts["audio"]):
+        raise ValueError(f"{mp4.name} does not have both video and audio")
 
 
 def check_remux(src: Path, dst: Path) -> None:
@@ -221,45 +270,54 @@ def check_remux(src: Path, dst: Path) -> None:
     fsync_path(dst)
 
 
-def remux(src: Path, lock: int | None = None) -> Path | None:
-    """Remux src into remux_tmp(src), check it and return it, or None on failure. Leaves src alone.
+def remux(src: Path, lock: int | None = None) -> Path:
+    """Remux src into remux_tmp(src), check it and return it. Leaves src alone. Raises Interrupted, or
+    OSError, ValueError or LookupError if it failed.
     lock is the job's lock, which ffmpeg inherits: if it outlives twrec, nothing else may write its output."""
-    for tool in ("ffmpeg", "ffprobe"):
-        if not shutil.which(tool):
-            log.warning("%s not found, skipping mp4 remux", tool)
-            return None
+    need_tools("ffmpeg", "ffprobe")
     tmp = remux_tmp(src)
-    r = subprocess.run(
-        ["ffmpeg", "-nostdin", "-y", "-loglevel", "warning", "-i", str(src),  # warning: for NEW_STREAM_RE
-         "-map", "0", "-c", "copy", "-movflags", "+faststart", str(tmp)],
-        capture_output=True, text=True, pass_fds=() if lock is None else (lock,),
-    )
     try:
-        if r.returncode != 0:
-            raise ValueError(r.stderr.strip()[-300:])
+        r = subprocess.run(
+            ["ffmpeg", "-nostdin", "-y", "-loglevel", "warning", "-i", str(src),  # warning: for NEW_STREAM_RE
+             "-map", "0", "-c", "copy", "-movflags", "+faststart", str(tmp)],
+            capture_output=True, text=True, errors="replace", pass_fds=() if lock is None else (lock,),
+        )
+        check_exit("ffmpeg", r.returncode, r.stderr)
         if m := NEW_STREAM_RE.search(r.stderr):  # other warnings are normal, e.g. after a timestamp jump
             raise ValueError(f"ffmpeg left out a stream that starts mid-file: {m[0]}")
         check_remux(src, tmp)
-    except (OSError, ValueError, LookupError) as e:
-        log.warning("mp4 remux of %s failed, keeping the original .ts: %s", src.name, e)
+    except Exception:
         tmp.unlink(missing_ok=True)
-        return None
+        raise
     return tmp
 
 
 def needs_remux(cfg: Config, job: dict) -> bool:
-    f = job.get("file", "")
-    # remux_skipped: remux already failed (or ffmpeg was missing) for this file; don't retry in a loop
-    return cfg.remux_mp4 and f.endswith(".ts") and job.get("remux_skipped") != f
+    # upload_ts: the user chose to upload the .ts itself (`twrec resolve --upload-ts`)
+    return (cfg.remux_mp4 and job.get("file", "").endswith(".ts") and not job.get("upload_ts")
+            and job.get("status") != "attention")
 
 
-def remux_job(cfg: Config, path: Path, job: dict, src: Path, lock: int | None = None) -> Path:
-    """Remux src and point the job at the mp4 (or mark the remux as skipped). Returns the job's media
-    file; the original is left for prepare_job to delete.
+def set_attention(path: Path, job: dict, reason: str) -> None:
+    """Keep the .ts, but do not upload, delete or remux it until the user has dealt with it."""
+    job.update(status="attention", error=" ".join(reason.split()))
+    for key in ("remux_to", "remux_skipped", "interrupted"):
+        job.pop(key, None)
+    write_json(path, job)
+    log.error("%s needs attention: the mp4 remux failed, so the .ts is kept and not uploaded "
+              "(see `twrec resolve`): %s", job["file"], job["error"])
+
+
+def remux_job(cfg: Config, path: Path, job: dict, src: Path, lock: int | None = None) -> Path | None:
+    """Remux src, point the job at the mp4 and return that; the original is left for prepare_job to
+    delete. Returns None if the job needs attention now, or if it was interrupted and is tried again.
 
     "remux_to" is saved just before the finished temporary file is renamed to it. So if it is set and
     the temporary file is gone, that rename was done and the mp4 is ours; any other existing mp4
     belongs to another recording and must not be overwritten."""
+    if job.get("remux_skipped") == src.name:  # from an older version, which then uploaded the .ts
+        set_attention(path, job, "an earlier mp4 remux failed (see twrec.log)")
+        return None
     status = job.get("status")
     if status == "remuxing":  # an earlier remux was interrupted
         status = "ready"
@@ -269,28 +327,39 @@ def remux_job(cfg: Config, path: Path, job: dict, src: Path, lock: int | None = 
         job.pop("remux_to", None)
         job["status"] = "remuxing"
         write_json(path, job)
-        if tmp := remux(src, lock):
-            plock = try_lock(cfg.base / ".parts.lock", block=True)
-            try:
-                dst = free_path(cfg, src.with_suffix(".mp4"), src)
-                job["remux_to"] = dst.name
+        try:
+            tmp = remux(src, lock)
+        except Interrupted as e:
+            job["interrupted"] = job.get("interrupted", 0) + 1
+            if job["interrupted"] >= MAX_INTERRUPTED:
+                set_attention(path, job, f"{e} {MAX_INTERRUPTED} times")
+            else:
+                job["status"] = status
                 write_json(path, job)
-                tmp.replace(dst)
-            finally:
-                unlock(plock)
-    job.pop("remux_to", None)
-    if dst:
-        job.update(file=dst.name, remuxed_from=src.name)
-    else:
-        job["remux_skipped"] = src.name
-    job["status"] = status
+                log.warning("mp4 remux of %s was interrupted (%s); will try again", src.name, e)
+            return None
+        except (OSError, ValueError, LookupError) as e:
+            set_attention(path, job, str(e) or repr(e))
+            return None
+        plock = try_lock(cfg.base / ".parts.lock", block=True)
+        try:
+            dst = free_path(cfg, src.with_suffix(".mp4"), src)
+            job["remux_to"] = dst.name
+            write_json(path, job)
+            tmp.replace(dst)
+        finally:
+            unlock(plock)
+    for key in ("remux_to", "interrupted"):
+        job.pop(key, None)
+    job.update(file=dst.name, remuxed_from=src.name, status=status)
     write_json(path, job)
-    return dst or src
+    return dst
 
 
 def prepare_job(cfg: Config, path: Path, job: dict, lock: int | None = None) -> Path | None:
     """With the job's lock held (and passed as lock): finalize a leftover interrupted recording and remux it to mp4 if
-    enabled. Returns the media file, or None if the job was removed."""
+    enabled. Returns the media file, or None if it must not be uploaded (now): the job was removed, or
+    the remux failed or was interrupted. Not for jobs that need attention."""
     media = job_media(path, job)
     if not media.exists():
         log.error("Job %s: file %s is missing, removing job", path.name, media.name)
@@ -305,6 +374,8 @@ def prepare_job(cfg: Config, path: Path, job: dict, lock: int | None = None) -> 
         media = path.parent / job["file"]
     if needs_remux(cfg, job):
         media = remux_job(cfg, path, job, media, lock)
+        if media is None:
+            return None
     if "remuxed_from" in job:  # the job points at the mp4 now, so the original can go (also after an interruption)
         fsync_path(path.parent)  # first make sure that a power failure cannot undo the mp4's or the job's rename
         (path.parent / job["remuxed_from"]).unlink(missing_ok=True)
@@ -345,6 +416,73 @@ def remux_only(cfg: Config, path: Path) -> bool:
         return True
     finally:
         unlock(lock)
+
+
+def resolve_job(cfg: Config, path: Path, mp4: Path | None = None, upload_ts: bool = False) -> Path:
+    """Put a job that needs attention back in the queue: with the user's own mp4, with the .ts as it is,
+    or else by remuxing it again right now. Returns its media file; raises OSError, ValueError, LookupError
+    or Interrupted, and then the job still needs attention (unless the new remux was interrupted)."""
+    lock = try_lock(lock_path(path))
+    if lock is None:
+        raise ValueError("busy: another process is handling it right now")
+    try:
+        job = json.loads(path.read_text("utf-8"))
+        if job.get("status") != "attention":
+            raise ValueError("it does not need attention (any more)")
+        src = path.parent / job["file"]
+        if mp4:
+            job["file"] = add_replacement(cfg, src, mp4).name
+        elif not src.exists():
+            raise ValueError(f"{src.name} is missing")
+        elif upload_ts:
+            job["upload_ts"] = True
+        elif not cfg.remux_mp4:
+            raise ValueError("remux_mp4 is off in the config, so it would not be remuxed")
+        job.update(status="ready", attempts=0)
+        for key in ("error", "next_try"):
+            job.pop(key, None)
+        if mp4 or upload_ts:
+            write_json(path, job)
+            return path.parent / job["file"]
+        media = prepare_job(cfg, path, job, lock)  # saves the job itself, also if it fails
+        if media is None:
+            if job["status"] == "attention":
+                raise ValueError(job["error"])
+            raise Interrupted("interrupted; it will be tried again")
+        return media
+    finally:
+        unlock(lock)
+
+
+def add_replacement(cfg: Config, src: Path, mp4: Path) -> Path:
+    """Copy the user's mp4 next to src, under src's name, and return it. Never replaces another file.
+    If it already is exactly there, use it as it is. Keeps src."""
+    check_replacement(mp4)
+    mp4 = mp4.resolve()
+    entry = next((e for e in local_files(cfg) if e["path"] == mp4), None)
+    if entry and entry["status"] != "local only":
+        raise ValueError(f"{mp4.name} belongs to another recording ({entry['status']})")
+    dst = src.with_suffix(".mp4")
+    if mp4 == dst.resolve():
+        fsync_path(dst)
+        return dst
+    tmp = remux_tmp(src)
+    if mp4 == tmp.resolve():
+        raise ValueError(f"{mp4.name} is a name that twrec uses itself; rename it first")
+    try:
+        shutil.copyfile(mp4, tmp)
+        fsync_path(tmp)
+        plock = try_lock(cfg.base / ".parts.lock", block=True)
+        try:
+            dst = free_path(cfg, dst, src)
+            tmp.rename(dst)
+        finally:
+            unlock(plock)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    fsync_path(dst.parent)  # before the job points at it
+    return dst
 
 
 # ───────────────────────── Local files ─────────────────────────

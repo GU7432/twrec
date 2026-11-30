@@ -64,7 +64,7 @@ const B=n=>{if(n==null)return"–";const u=["B","KiB","MiB","GiB","TiB"];let i=0
 const R=n=>n==null?"–":(n*8>=1e6?(n*8/1e6).toFixed(1)+" Mbps":(n*8/1e3).toFixed(0)+" kbps");
 const T=s=>{if(s==null)return"–";s=Math.floor(s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return(h?h+":":"")+String(m).padStart(h?2:1,"0")+":"+String(x).padStart(2,"0")};
 const D=t=>{const d=new Date(t*1000);return d.toLocaleString(undefined,{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"})};
-const ST={held:["Not uploading",""],uploaded:["Uploaded","ok"],ready:["Queued","wait"],remuxing:["Remuxing","wait"],uploading:["Uploading","wait"],failed:["Failed","bad"],recording:["Recording","wait"]};
+const ST={held:["Not uploading",""],uploaded:["Uploaded","ok"],ready:["Queued","wait"],remuxing:["Remuxing","wait"],uploading:["Uploading","wait"],failed:["Failed","bad"],attention:["Needs attention","bad"],recording:["Recording","wait"]};
 const samples={};
 const SW=c=>c.upload?"":`<span class="tag" title="Uploads disabled for this channel (via twrec set-upload or channels.txt)">Not uploading</span>`;
 // Rate over a sliding window: streamlink writes a whole HLS segment (~2-6 s of video) at once,
@@ -111,7 +111,7 @@ async function tick(){
   return`<tr><td class="num">${D(h.end)}</td><td>${esc(h.login)}</td><td class="ell" title="${esc(h.title)}">${esc(h.title)}<div class="mut ell">${esc(h.file)}</div></td><td class="r num">${T(h.duration)}</td><td class="r num">${B(h.size)}</td><td class="r num">${h.duration?R(h.size/h.duration):"–"}</td><td>${h.upload==="uploaded"?`<a class="tag ok" href="https://archive.org/details/${esc(h.identifier)}" target="_blank">${l}</a>`:`<span class="tag ${c}" title="${esc(h.error||"")}">${l}</span>`}</td></tr>`}).join("")}</table>`:`<div class="empty">No history yet (only recordings finished by this version are logged)</div>`;
 }
 // Files on disk: same list and states as `twrec files`. Polled less often because it scans the disk.
-const FC={recording:"wait",remuxing:"wait",uploading:"wait",queued:"wait",failed:"bad",missing:"bad"};
+const FC={recording:"wait",remuxing:"wait",uploading:"wait",queued:"wait",failed:"bad",attention:"bad",missing:"bad"};
 let files=null;
 function drawFiles(){
  if(!files)return;

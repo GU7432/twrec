@@ -7,7 +7,7 @@ Watch Twitch channels, record them when they go live, and upload the recordings 
 - Live detection: batched Twitch GQL queries (approach taken from [biliup](https://github.com/biliup/biliup)), up to 30 channels per request
 - Recording: streamlink (with built-in Twitch ad filtering), optional segmenting
 - Upload: talks to the IA S3 API directly; failures retry with exponential backoff and resume after a restart
-- Dependencies: `streamlink`; optional `ffmpeg` with `ffprobe` (lossless remux to mp4 after recording, also for channels with uploads off; the `.ts` is only deleted once the mp4 is known to be complete, otherwise the `.ts` is kept, e.g. if ffmpeg left out a video or audio stream that starts mid-file)
+- Dependencies: `streamlink`; `ffmpeg` with `ffprobe` unless `remux_mp4 = false` (lossless remux to mp4 after recording, also for channels with uploads off; the `.ts` is only deleted once the mp4 is known to be complete, otherwise it [needs attention](#when-a-remux-fails))
 
 ## Usage
 
@@ -29,6 +29,7 @@ uv run twrec upload [--retry] # only process the upload queue (pairs with run --
 uv run twrec set-upload on|off <channel>…  # per-channel upload switch, see below
 uv run twrec files [channel…] # list every recording on disk with its state, see below
 uv run twrec delete <channel> <date|file>…  # delete local recordings, see below
+uv run twrec resolve <file> …  # deal with a failed mp4 remux, see below
 ```
 
 To keep it running, use tmux or a systemd user service running `uv run --project /path/to/twitch-recoder twrec -c /path/to/config.toml run`.
@@ -103,6 +104,7 @@ somechannel
 | `remuxing` / `uploading` | being remuxed to mp4 / being uploaded |
 | `queued` | waiting to upload |
 | `failed` | upload failed, will retry automatically |
+| `attention` | the mp4 remux failed; kept locally until you [deal with it](#when-a-remux-fails) |
 | `held` | uploading is off for this channel; kept locally |
 | `uploaded, verifying` | uploaded, waiting for IA to list it so the MD5 can be checked |
 | `uploaded, auto-delete in N h` | uploaded and verified; the local copy is deleted in N hours |
@@ -125,6 +127,30 @@ uv run twrec delete somechannel 2026-11-28 -y               # delete without ask
 - Files being recorded, remuxed or uploaded right now are skipped
 - The date is the item's date (the day the stream started), the same one `twrec files` shows
 - Nothing is renumbered: later files in the same item continue the existing `-pN` numbering
+
+## When a remux fails
+
+With `remux_mp4 = true`, a recording needs attention if it could not be remuxed to a complete mp4:
+
+- ffmpeg failed, or left out a video or audio stream that starts mid-file
+- the mp4 and the `.ts` do not have the same number of packets, or this could not be checked
+- `ffmpeg` or `ffprobe` is missing
+
+The mp4 is discarded. The `.ts` is kept, and it is **not uploaded, deleted or tried again by itself**, not even after a restart or by `twrec upload --retry`. The reason is in the log, `twrec status`, `twrec files` and on the status page. Other files are not affected, and the item's derive does not wait for this one. Stopping twrec during a remux is not a failure: the remux is tried again later (but the third time it is interrupted counts as a failure).
+
+Then choose one:
+
+```sh
+uv run twrec resolve somechannel-2026-11-28 --retry            # remux and check it again now, e.g. after installing ffmpeg
+uv run twrec resolve somechannel-2026-11-28 --use fixed.mp4    # use an mp4 that you made
+uv run twrec resolve somechannel-2026-11-28 --upload-ts        # upload the .ts itself
+```
+
+- The file can be given by its name (with or without extension) or path. Afterwards it is uploaded as usual, so only if uploads are on
+- `--use` copies your mp4 and keeps the item and metadata; it also keeps the file name, unless that is already taken. If the mp4 is already next to the `.ts` under its name, it is used directly instead of copied. From then on it is handled like any recording, including automatic deletion after the upload
+- **With `--use`, you must make sure that the mp4 is complete.** It is only checked to be an mp4 with video and audio, not compared with the `.ts`, since you may have re-encoded it. The `.ts` is never deleted automatically; delete it yourself once the mp4 is fine. `twrec delete` with a name **without extension**, or with a date, also deletes the mp4, so include `.ts`
+- Files whose remux failed in an older version and that are not uploaded yet need attention too
+- With `remux_mp4 = false`, the `.ts` is uploaded as before. Files that already need attention still have to be resolved
 
 ## Status page
 
@@ -170,7 +196,7 @@ ia upload <streamer>-<YYYY-MM-DD> <file.mp4> \
 - **Other files on IA are never overwritten**: before uploading, twrec checks which files the item already has. If one has the same name but different content, the first 8 characters of the MD5 are added to the uploaded file's name (the local file keeps its name); if the content is the same, it is not uploaded again; if the list cannot be fetched, the upload is retried later. Only a re-upload after a failed MD5 check replaces a file: the bad copy on IA. Uploads also ask IA to keep any replaced version (`x-archive-keep-old-version`)
 - Item metadata is only written on the first upload (when the item is created)
 - **Derive is sent only once**: every file is uploaded with `queue-derive=0`, so one part's derive never blocks the next.
-  Once an item has no files still recording or waiting to upload, and more than `derive_delay` (default 1 hour, to allow for reconnects) has passed since its last upload, a single `derive.php` is sent for the whole item via the Tasks API.
+  Once an item has no files still recording or waiting to upload (not counting those that need attention), and more than `derive_delay` (default 1 hour, to allow for reconnects) has passed since its last upload, a single `derive.php` is sent for the whole item via the Tasks API.
   This matches `ia upload item p1 p2 p3`, which only derives on the last file. Items awaiting derive are kept in `derive.json` and shown by `twrec status`
 - **MD5 verification**: each file's MD5 is computed before upload and sent as `Content-MD5`, so IA S3 rejects a corrupted upload (same as `ia upload --verify`).
   After upload, the MD5 IA lists for the file (metadata API) is compared with the local one: first check 10 minutes after upload, then every 30 minutes until IA lists it. On a mismatch the file is queued for upload again

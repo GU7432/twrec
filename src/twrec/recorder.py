@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -503,6 +504,11 @@ class Watcher:
                else "no segmenting")
         log.info("Watching %d channels (checking every %ds, %s), IA upload: %s",
                  len(cfg.channels()), cfg.check_interval, seg, "on" if self.upload else "off")
+        if cfg.remux_mp4:
+            for tool in ("ffmpeg", "ffprobe"):
+                if not shutil.which(tool):
+                    log.warning("%s not found: recordings will need attention instead of being uploaded "
+                                "(install it, or set remux_mp4 = false)", tool)
         if self.upload or cfg.remux_mp4:
             threading.Thread(target=self.worker, daemon=True, name="worker").start()
         try:

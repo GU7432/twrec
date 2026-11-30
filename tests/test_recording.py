@@ -299,7 +299,11 @@ def test_worker_survives_an_unreadable_channel_list(make_cfg, make_job, monkeypa
     path = make_job(cfg)
     cfg.channels_file.write_bytes(b"\xff\xfe")
     watcher = twrec.recorder.Watcher(cfg, upload=False)
-    monkeypatch.setattr(twrec.jobs, "remux", lambda src, lock: None)
+
+    def remux(src, lock):
+        raise ValueError("boom")
+
+    monkeypatch.setattr(twrec.jobs, "remux", remux)
     waits = []
 
     def wait(timeout):
@@ -310,7 +314,7 @@ def test_worker_survives_an_unreadable_channel_list(make_cfg, make_job, monkeypa
 
     monkeypatch.setattr(watcher.stop_ev, "wait", wait)
     watcher.worker()
-    assert waits == ["recording", "ready"]  # untouched at first, then processed
+    assert waits == ["recording", "attention"]  # untouched at first, then processed
 
 
 def test_channel_that_cannot_be_started_does_not_block_others(make_cfg, monkeypatch):

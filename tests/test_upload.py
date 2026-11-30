@@ -424,3 +424,25 @@ def test_remote_file_list(monkeypatch, body, expected):
     r = SimpleNamespace(raise_for_status=lambda: None, json=lambda: body)
     monkeypatch.setattr(requests, "get", lambda *a, **k: r)
     assert twrec.ia.ia_remote_files("item") == expected
+
+
+# ───────────── derive ─────────────
+
+
+@pytest.mark.parametrize("status, derived", [("ready", False), ("failed", False), ("attention", True)])
+def test_derive_waits_for_every_file_except_those_that_need_attention(
+        make_cfg, make_job, clock, monkeypatch, status, derived):
+    cfg = make_cfg()
+    make_job(cfg, status=status, identifier="item")
+    twrec.ia.queue_derive(cfg, "item")
+    clock.now += cfg.ia_derive_delay
+    posts = []
+
+    def post(url, json, **kwargs):
+        posts.append(json["identifier"])
+        return SimpleNamespace(content=b"x", json=lambda: {"success": True})
+
+    monkeypatch.setattr(requests, "post", post)
+    twrec.ia.maybe_derive(cfg)
+    assert posts == (["item"] if derived else [])
+    assert ("item" in twrec.jobs._derive_queue(cfg)) == (not derived)

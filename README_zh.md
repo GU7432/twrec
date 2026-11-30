@@ -7,7 +7,7 @@ Twitch 直播監控錄製，錄完自動上傳 Internet Archive。純 CLI，以 
 - 開播檢測：Twitch GQL 批次查詢（做法取自 [biliup](https://github.com/biliup/biliup)），一次最多 30 個頻道
 - 錄製：streamlink（內建 Twitch 廣告過濾），可選擇分段
 - 上傳：直接打 IA S3 API；失敗會以指數退避重試，重啟後也會接續上傳
-- 依賴：`streamlink`；選用 `ffmpeg`（含 `ffprobe`；錄完後無損轉 mp4，沒開上傳的頻道也會轉。確認 mp4 內容完整後才會刪除 `.ts`，否則保留 `.ts`，例如 ffmpeg 漏掉了中途才出現的影片或聲音串流時）
+- 依賴：`streamlink`；除非設定 `remux_mp4 = false`，否則也需要 `ffmpeg`（含 `ffprobe`；錄完後無損轉 mp4，沒開上傳的頻道也會轉。確認 mp4 內容完整後才會刪除 `.ts`，否則會標成[需要處理](#轉檔失敗時)）
 
 ## 使用
 
@@ -29,6 +29,7 @@ uv run twrec upload [--retry] # 只上傳佇列中的檔案（搭配 run --no-up
 uv run twrec set-upload on|off 頻道…  # 個別頻道的上傳開關，見下方
 uv run twrec files [頻道…]    # 列出本機所有錄製檔與狀態，見下方
 uv run twrec delete 頻道 日期|檔名…  # 刪除本機錄製檔，見下方
+uv run twrec resolve 檔案 …   # 處理轉 mp4 失敗的檔案，見下方
 ```
 
 想常駐的話，用 tmux 或 systemd user service 執行 `uv run --project /path/to/twitch-recoder twrec -c /path/to/config.toml run` 即可。
@@ -103,6 +104,7 @@ somechannel
 | `remuxing` / `uploading` | 正在轉 mp4／正在上傳 |
 | `queued` | 等待上傳 |
 | `failed` | 上傳失敗，稍後自動重試 |
+| `attention` | 轉 mp4 失敗，留在本機，等你[處理](#轉檔失敗時) |
 | `held` | 該頻道關閉上傳，留在本機 |
 | `uploaded, verifying` | 已上傳，等 IA 列出檔案以比對 MD5 |
 | `uploaded, auto-delete in N h` | 已上傳並驗證，N 小時後自動刪除本機檔 |
@@ -125,6 +127,30 @@ uv run twrec delete somechannel 2026-11-28 -y               # 不詢問直接刪
 - 正在錄製、轉檔或上傳的檔案會被略過，不會刪
 - 日期是 item 的日期（直播開始那天），和 `twrec files` 顯示的一致
 - 刪除不會重新編號：之後同一個 item 的新檔案會接續原本的 `-pN` 編號
+
+## 轉檔失敗時
+
+`remux_mp4 = true` 時，如果無法轉成完整的 mp4，錄影就會標成「需要處理」（`attention`）：
+
+- ffmpeg 轉檔失敗，或漏掉中途才出現的影片或聲音串流
+- mp4 和 `.ts` 的封包數不同，或無法檢查
+- 缺少 `ffmpeg` 或 `ffprobe`
+
+有問題的 mp4 會刪掉，`.ts` 會保留，而且**不會自動上傳、刪除或重試**，重新啟動或執行 `twrec upload --retry` 也一樣。原因會顯示在 log、`twrec status`、`twrec files` 和狀態網頁。其他檔案不受影響，同一個 item 的 derive 也不會等它。轉檔途中停止 twrec 不算失敗，之後會再試（但第三次被中斷就算失敗）。
+
+接著選一種方式處理：
+
+```sh
+uv run twrec resolve somechannel-2026-11-28 --retry            # 立刻重新轉檔並檢查，例如裝好 ffmpeg 之後
+uv run twrec resolve somechannel-2026-11-28 --use fixed.mp4    # 改用你自己做好的 mp4
+uv run twrec resolve somechannel-2026-11-28 --upload-ts        # 直接上傳 .ts
+```
+
+- 檔案可以用檔名（可省略副檔名）或路徑指定。處理完後照一般流程上傳，所以要開著上傳才會傳
+- `--use` 會複製你的 mp4，並沿用原本的 item 和 metadata；檔名也會沿用，除非已經有別的檔案用了。如果 mp4 已經放在 `.ts` 旁邊，而且檔名相同（只有副檔名不同），就直接使用，不另外複製。之後它就和一般錄影一樣，上傳後也可能自動刪除
+- **使用 `--use` 時，要自己確認 mp4 內容完整。** 程式只確認它是 mp4，而且有影片和聲音，不會和 `.ts` 比對，因為你可能重新編碼過。`.ts` 不會自動刪除，確認 mp4 沒問題後再自己刪。用 `twrec delete` 時，如果**省略副檔名**或指定日期，會連 mp4 一起刪掉，所以檔名要加上 `.ts`
+- 舊版轉檔失敗、但還沒上傳的檔案，也會標成需要處理
+- `remux_mp4 = false` 時照舊上傳 `.ts`；已經標成需要處理的檔案，還是要用上面的指令處理
 
 ## 狀態網頁
 
@@ -170,7 +196,7 @@ ia upload <直播主>-<YYYY-MM-DD> <檔案.mp4> \
 - **不會覆蓋 IA 上的其他檔案**：上傳前會先查 item 裡已有的檔案。如果有同名但內容不同的檔案，就在上傳的檔名後面加上 MD5 前 8 碼（本機檔名不變）；內容相同就不重傳；查不到清單就稍後再試。只有 MD5 驗證失敗後重傳時，才會取代 IA 上那個損毀的檔案。上傳時也會請 IA 保留被取代的舊版（`x-archive-keep-old-version`）
 - item 的 metadata 只會在第一次上傳（建立 item）時寫入
 - **derive 只送一次**：每個檔案上傳時都帶 `queue-derive=0`，不會因為前一段的 derive 卡住下一段。
-  等 item 沒有還在錄製或等待上傳的檔案，並且距離最後一次上傳超過 `derive_delay`（預設 1 小時，用來容許斷線重錄），才透過 Tasks API 對整個 item 送一次 `derive.php`。
+  等 item 沒有還在錄製或等待上傳的檔案（不含需要處理的檔案），並且距離最後一次上傳超過 `derive_delay`（預設 1 小時，用來容許斷線重錄），才透過 Tasks API 對整個 item 送一次 `derive.php`。
   效果等同 `ia upload item p1 p2 p3` 只在最後一個檔案 derive。待 derive 的 item 記錄在 `derive.json`，`twrec status` 看得到
 - **MD5 驗證**：上傳前先算出檔案的 MD5，並用 `Content-MD5` 送出，檔案在傳輸中損毀時 IA S3 會直接拒收（等同 `ia upload --verify`）。
   上傳完成後，再用 metadata API 比對 IA 上的 MD5 和本機是否一致：上傳後 10 分鐘第一次檢查，之後每 30 分鐘檢查一次，直到 IA 列出該檔案為止。不一致的話會重新排入上傳

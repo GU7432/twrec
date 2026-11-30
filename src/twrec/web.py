@@ -78,7 +78,7 @@ def web_snapshot(cfg: Config) -> dict:
             h["upload"] = "uploaded"
         elif j:
             h["upload"] = "held" if is_held(j, opts.get(j.get("login"), True)) else j.get("status")
-            h["error"] = str(j.get("error", ""))[:200] if j.get("status") == "failed" else ""
+            h["error"] = str(j.get("error", ""))[:400] if j.get("status") in ("failed", "attention") else ""
         else:
             h["upload"] = ""
         history.append(h)
@@ -97,7 +97,7 @@ def web_snapshot(cfg: Config) -> dict:
         "upload": up, "net": net_bytes(), "disk": disk,
         "queue": [{"file": j.get("file"), "status": j.get("status"),
                    "identifier": j.get("identifier"), "attempts": j.get("attempts", 0),
-                   "error": str(j.get("error", ""))[:200],
+                   "error": str(j.get("error", ""))[:400],
                   "held": is_held(j, opts.get(j.get("login"), True)),
                    "next_try_in": max(0, j.get("next_try", 0) - now),
                    "size": fsize(p.parent / j.get("file", ""))}
@@ -114,9 +114,11 @@ def web_files(cfg: Config) -> dict:
     for e in local_files(cfg):
         f = {"login": e["login"], "date": e["date"], "file": e["path"].name, "size": e["size"],
              "status": e["status"], "identifier": e["identifier"]}
+        job = e["job"]
+        if e["status"] in ("failed", "attention"):
+            f["error"] = str(job.get("error", ""))[:400]
         if e["status"] == "failed":
-            job = e["job"]
-            f.update(error=str(job.get("error", ""))[:200], attempts=job.get("attempts", 0),
+            f.update(attempts=job.get("attempts", 0),
                      next_try_in=max(0, job.get("next_try", 0) - now))
         files.append(f)
     return {"files": files}

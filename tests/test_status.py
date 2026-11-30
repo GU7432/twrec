@@ -38,6 +38,7 @@ def status_output(cfg, capsys) -> str:
     ("remuxing", False, "remuxing"), ("uploading", False, "uploading"),
     ("ready", True, "ready"), ("failed", True, "failed"),
     ("remuxing", True, "remuxing"), ("uploading", True, "uploading"),
+    ("attention", True, "attention"), ("attention", False, "attention"),  # not hidden by uploads being off
 ])
 def test_every_view_agrees(make_state, capsys, status, upload_on, shown):
     cfg, path = make_state(status, upload_on)
@@ -55,11 +56,25 @@ def test_every_view_agrees(make_state, capsys, status, upload_on, shown):
     assert history["upload"] == shown
 
     out = status_output(cfg, capsys)
-    queued = upload_on and status != "failed"
+    queued = upload_on and status not in ("failed", "attention")
     failed = upload_on and status == "failed"
     assert f"Queued: {queued:d}, failed (will retry): {failed:d}, held locally (upload off): {held:d}\n" in out
     assert ("‖ rec_1.ts" in out) == held
-    assert (f"… rec_1.ts  ({status}; uploads off for foo)" in out) == (not upload_on and not held)
+    assert (f"… rec_1.ts  ({status}; uploads off for foo)" in out) == (
+        not upload_on and status in ("remuxing", "uploading"))
+    assert ("Needs attention" in out) == ("! rec_1.ts" in out) == (status == "attention")
+
+
+def test_every_view_says_why_a_file_needs_attention(make_state, capsys):
+    cfg, path = make_state("attention", True)
+    reason = "packets do not match " + "x" * 300
+    twrec.util.write_json(path, {**load(path), "error": reason})
+    page = twrec.web.web_snapshot(cfg)
+    assert page["queue"][0]["error"] == page["history"][0]["error"] == reason
+    assert twrec.web.web_files(cfg)["files"][0]["error"] == reason
+    assert f"! rec_1.ts  {reason}\n" in status_output(cfg, capsys)
+    twrec.cli.cmd_files(SimpleNamespace(config=str(cfg.path), channels=[], date=None))
+    assert reason in capsys.readouterr().out
 
 
 def test_current_upload_is_listed_once_after_uploads_are_turned_off(make_state, capsys, monkeypatch):

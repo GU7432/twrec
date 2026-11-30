@@ -214,11 +214,12 @@ def queue_derive(cfg: Config, identifier: str) -> None:
 
 def maybe_derive(cfg: Config, force: bool = False) -> None:
     """Queue a derive for each item that has no files still recording/pending upload and whose last
-    upload was more than derive_delay ago."""
+    upload was more than derive_delay ago. Files that need attention do not hold it up (that may take
+    days); uploading them later queues another derive."""
     q = _derive_queue(cfg)
     if not q:
         return
-    busy = {job_identifier(cfg, j) for _, j in list_jobs(cfg)}
+    busy = {job_identifier(cfg, j) for _, j in list_jobs(cfg) if j.get("status") != "attention"}
     for ident, last in q.items():
         if ident in busy or (not force and time.time() - last < cfg.ia_derive_delay):
             continue
@@ -253,6 +254,8 @@ def process_job(cfg: Config, path: Path, progress, retry: bool = False, on_start
         if not path.exists():
             return False  # deleted (`twrec delete`) after it was listed
         job = json.loads(path.read_text("utf-8"))
+        if job.get("status") == "attention":
+            return False  # only `twrec resolve` changes that, not even retry
         if not retry and job.get("status") == "failed" and time.time() < job.get("next_try", 0):
             return False
         media = prepare_job(cfg, path, job, lock)

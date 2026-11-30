@@ -21,12 +21,14 @@ from .config import (
 from .ia import ia_ready, maybe_derive, maybe_verify, process_job
 from .jobs import (
     DATE_RE,
+    Interrupted,
     _derive_queue,
     _verify_queue,
     delete_entry,
     is_held,
     list_jobs,
     local_files,
+    resolve_job,
     watcher_pid,
 )
 from .recorder import Twitch, Watcher
@@ -111,6 +113,8 @@ def print_files(entries: list[dict]) -> None:
             print(f"{login}")
         ident = f"  → {e['identifier']}" if e["identifier"] else ""
         print(f"  {e['date']}  {e['path'].name:<36} {human(e['size']):>10}  {e['status']}{ident}")
+        if e["status"] == "attention":
+            print(f"      {e['job'].get('error', '')}")
 
 
 def cmd_files(args) -> None:
@@ -158,6 +162,26 @@ def cmd_delete(args) -> None:
     if gone and cfg.base.exists():  # drop verify entries of deleted uploaded files
         _verify_queue(cfg, lambda q: [q.pop(k) for k in list(q) if str(Path(k).resolve()) in gone])
     print(f"Deleted {deleted} file(s)")
+
+
+def cmd_resolve(args) -> None:
+    cfg = Config(Path(args.config))
+    path = Path(args.file).resolve()
+    found = [e for e in local_files(cfg) if e["job"] and e["job"].get("status") == "attention"
+             and (e["path"] == path or args.file in (e["path"].name, e["path"].stem))]
+    if not found:
+        sys.exit(f"No file that needs attention matches {args.file} (see `twrec status`)")
+    if len(found) > 1:
+        sys.exit("Several files match, give the path instead:\n" + "\n".join(f"  {e['path']}" for e in found))
+    ts = found[0]["path"]
+    try:
+        media = resolve_job(cfg, found[0]["job_path"], mp4=Path(args.use) if args.use else None,
+                            upload_ts=args.upload_ts)
+    except (OSError, ValueError, LookupError, Interrupted) as e:
+        sys.exit(f"{ts.name}: {e}")
+    print(f"Resolved: {media.name} is uploaded as usual if uploads are on (by `twrec run` or `twrec upload`)")
+    if args.use and ts.exists():
+        print(f"The original is kept; delete it yourself once the mp4 is fine: {ts}")
 
 
 def cmd_set_upload(args) -> None:
@@ -232,6 +256,11 @@ def cmd_status(args) -> None:
     waiting = [j for j in active if opts.get(j.get("login"), True)]
     finishing = [j for j in active if j not in waiting]  # uploads were turned off, but this step still finishes
     failed = [j for _, j in jobs if j.get("status") == "failed" and j not in held]
+    attention = [j for _, j in jobs if j.get("status") == "attention"]
+    if attention:
+        print(f"Needs attention (not uploaded, see `twrec resolve -h`): {len(attention)}")
+    for j in attention:
+        print(f"  ! {j['file']}  {j.get('error', '')}")
     print(f"Queued: {len(waiting)}, failed (will retry): {len(failed)}, held locally (upload off): {len(held)}")
     for j in waiting:
         print(f"  · {j['file']}  → {j.get('identifier', '?')}")
@@ -273,6 +302,8 @@ def cmd_upload(args) -> None:
         print()
     maybe_derive(cfg, force=True)  # derive immediately for items with nothing still recording
     maybe_verify(cfg, check_now=True)
+    if n := sum(job.get("status") == "attention" for _, job in list_jobs(cfg)):
+        print(f"{n} file(s) need attention and were not uploaded (see `twrec status`)")
 
 
 def main() -> None:
@@ -309,6 +340,14 @@ def main() -> None:
     x.add_argument("-n", "--dry-run", action="store_true", help="only show what would be deleted")
     x.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
     x.set_defaults(fn=cmd_delete)
+    v = sub.add_parser("resolve", help="deal with a recording that needs attention because its mp4 remux failed")
+    v.add_argument("file", help="file name (with or without extension) or path, as shown by `twrec status`")
+    how = v.add_mutually_exclusive_group(required=True)
+    how.add_argument("--retry", action="store_true", help="remux and check it again now")
+    how.add_argument("--use", metavar="MP4", help="use this mp4 instead (copied; the .ts is kept). You must make "
+                     "sure that it is complete: it is only checked to have video and audio")
+    how.add_argument("--upload-ts", action="store_true", help="upload the .ts itself")
+    v.set_defaults(fn=cmd_resolve)
     c = sub.add_parser("check", help="check who is live now (no recording)")
     c.add_argument("channels", nargs="*")
     c.set_defaults(fn=cmd_check)
