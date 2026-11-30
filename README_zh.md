@@ -167,6 +167,7 @@ ia upload <直播主>-<YYYY-MM-DD> <檔案.mp4> \
 - **斷線重錄沿用同一個 item**：上一個錄影結束後 `reconnect_window`（預設 30 分鐘）內又開始錄，就沿用上一個的 item 和日期，所以就算重開台時已經過了午夜，也不會被算成隔天。記錄在 `items.json`；設成 `0` 可關閉
 - 檔名：只有一個檔案時是 `<直播主>-<日期>.mp4`；有分段，或同一個 item 有第二個檔案起（例如斷線重錄、同一天開第二場），檔名會加上 `-p1`、`-p2`…。編號記錄在 `parts.json`
 - 命名格式可以在 `config.toml` 的 `[ia]` 區段用模板修改（`identifier`、`filename`、`title`、`subject`）
+- **不會覆蓋 IA 上的其他檔案**：上傳前會先查 item 裡已有的檔案。如果有同名但內容不同的檔案，就在上傳的檔名後面加上 MD5 前 8 碼（本機檔名不變）；內容相同就不重傳；查不到清單就稍後再試。只有 MD5 驗證失敗後重傳時，才會取代 IA 上那個損毀的檔案。上傳時也會請 IA 保留被取代的舊版（`x-archive-keep-old-version`）
 - item 的 metadata 只會在第一次上傳（建立 item）時寫入
 - **derive 只送一次**：每個檔案上傳時都帶 `queue-derive=0`，不會因為前一段的 derive 卡住下一段。
   等 item 沒有還在錄製或等待上傳的檔案，並且距離最後一次上傳超過 `derive_delay`（預設 1 小時，用來容許斷線重錄），才透過 Tasks API 對整個 item 送一次 `derive.php`。

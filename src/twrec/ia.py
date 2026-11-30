@@ -55,6 +55,9 @@ def ia_headers(cfg: Config, meta: dict, size: int) -> dict:
         # maybe_derive() queues a single derive once the whole item is uploaded (like `ia upload`
         # with multiple files, which only derives on the last one).
         "x-archive-queue-derive": "0",
+        # If a file of this name exists after all (pick_remote_name cannot see one that IA does not
+        # list yet), IA keeps it under history/ instead of losing it (the default of `ia upload` too)
+        "x-archive-keep-old-version": "1",
         "Content-Length": str(size),
     }
     for key, value in meta.items():
@@ -73,9 +76,10 @@ def file_md5(path: Path) -> str:
     return h.hexdigest()
 
 
-def ia_upload(cfg: Config, identifier: str, media: Path, meta: dict, progress, md5: str) -> None:
+def ia_upload(cfg: Config, identifier: str, media: Path, meta: dict, progress, md5: str, name: str) -> None:
+    """Upload media as `name`, replacing any file of that name (see pick_remote_name)."""
     size = media.stat().st_size
-    url = f"{IA_S3}/{identifier}/{quote(media.name)}"
+    url = f"{IA_S3}/{identifier}/{quote(name)}"
     headers = ia_headers(cfg, meta, size)
     headers["Content-MD5"] = md5  # IA S3 rejects the upload if what it received does not match (as `ia upload --verify`)
     last = ""
@@ -105,19 +109,46 @@ def ia_upload(cfg: Config, identifier: str, media: Path, meta: dict, progress, m
 # ───────────────────────── Verify and derive ─────────────────────────
 
 
-def ia_remote_md5(identifier: str, name: str) -> str | None:
-    """The MD5 IA lists for a file; "" if IA does not list it yet; None if the lookup failed."""
+def ia_remote_files(identifier: str) -> dict[str, str] | None:
+    """{name: MD5} of the files IA lists in an item ("" if it has no MD5); empty if there is no such
+    item yet; None if the lookup failed."""
     try:
         r = requests.get(f"{IA_META}/{identifier}/files", timeout=30)
         r.raise_for_status()
-        files = r.json().get("result") or []
-    except (requests.RequestException, ValueError, AttributeError) as e:
+        body = r.json()
+        if "result" not in body:
+            # A missing item is a 200 with this error; anything else says nothing about the item
+            if str(body.get("error", "")).startswith("Couldn't locate item"):
+                return {}
+            raise ValueError(f"unexpected response: {str(body)[:200]}")
+        return {f["name"]: str(f.get("md5") or "").lower() for f in body["result"]}
+    except (requests.RequestException, ValueError, LookupError, AttributeError, TypeError) as e:
         log.warning("Failed to fetch file list of %s: %s; will retry", identifier, e)
         return None
-    for f in files:
-        if f.get("name") == name:
-            return str(f.get("md5") or "").lower()
-    return ""
+
+
+def ia_remote_md5(identifier: str, name: str) -> str | None:
+    """The MD5 IA lists for a file; "" if IA does not list it yet; None if the lookup failed."""
+    files = ia_remote_files(identifier)
+    return None if files is None else files.get(name, "")
+
+
+def pick_remote_name(job: dict, media: Path) -> tuple[str, bool]:
+    """The name to upload media as, and whether IA already has exactly this file under that name.
+
+    Never the name of a different file on IA, e.g. after parts.json was lost: its local copy may be
+    long gone. The alternative name is made from the MD5, so that a retry picks the same one again.
+    Only a bad copy of this very upload ("replace", set by maybe_verify) may be overwritten."""
+    files = ia_remote_files(job["identifier"])
+    if files is None:
+        raise RuntimeError("could not check which files are already on IA")
+    for name in (media.name, f"{media.stem}_{job['md5'][:8]}{media.suffix}"):
+        if name not in files or files[name] == job["md5"] or job.get("replace") == [name, files[name]]:
+            if name != media.name:
+                log.warning("IA already has a different %s/%s; uploading as %s",
+                            job["identifier"], media.name, name)
+            return name, files.get(name) == job["md5"]
+    raise RuntimeError(f"IA already has different files named {media.name} and {name}")
 
 
 def is_uploaded_copy(media: Path, e: dict) -> bool:
@@ -156,6 +187,7 @@ def maybe_verify(cfg: Config, check_now: bool = False) -> None:
                     log.warning("Not re-uploading %s: the uploaded file was removed or replaced", media.name)
                 elif not job_path.exists():
                     write_json(job_path, {**e["job"], "status": "ready", "attempts": 0,
+                                          "replace": [e["file"], remote],
                                           "error": f"MD5 mismatch on IA ({remote}), re-uploading"})
                     log.info("Re-queued %s for upload", media.name)
                 _verify_queue(cfg, lambda q: q.pop(key, None))
@@ -234,10 +266,14 @@ def process_job(cfg: Config, path: Path, progress, retry: bool = False, on_start
         write_json(path, job)
         if on_start:
             on_start(job, st.st_size)
-        log.info("Uploading %s -> https://archive.org/details/%s (%s, MD5 %s)",
-                 media.name, job["identifier"], human(st.st_size), job["md5"])
         try:
-            ia_upload(cfg, job["identifier"], media, job["metadata"], progress, job["md5"])
+            name, done = pick_remote_name(job, media)
+            if done:  # e.g. twrec was stopped after the upload, but before it was recorded
+                log.info("Already on IA, not uploading again: %s/%s", job["identifier"], name)
+            else:
+                log.info("Uploading %s -> https://archive.org/details/%s (%s, MD5 %s)",
+                         media.name, job["identifier"], human(st.st_size), job["md5"])
+                ia_upload(cfg, job["identifier"], media, job["metadata"], progress, job["md5"], name)
         except Exception as e:
             job["attempts"] = job.get("attempts", 0) + 1
             delay = min(6 * 3600, 300 * 2 ** (job["attempts"] - 1))
@@ -245,15 +281,17 @@ def process_job(cfg: Config, path: Path, progress, retry: bool = False, on_start
             write_json(path, job)
             log.error("Upload of %s failed: %s (retrying in %d min)", media.name, e, delay // 60)
             return True
-        log.info("Upload complete: https://archive.org/details/%s/%s", job["identifier"], media.name)
+        log.info("Upload complete: https://archive.org/details/%s/%s", job["identifier"], name)
         queue_derive(cfg, job["identifier"])
+        record = {"time": datetime.now(timezone.utc).isoformat(), "identifier": job["identifier"],
+                  "file": media.name, "size": st.st_size, "md5": job["md5"]}
+        if name != media.name:  # "file" stays the local name: the status page matches it with the history
+            record["uploaded_as"] = name
         with open(cfg.base / "uploaded.jsonl", "a", encoding="utf-8") as f:
-            f.write(json.dumps({"time": datetime.now(timezone.utc).isoformat(),
-                                "identifier": job["identifier"], "file": media.name,
-                                "size": st.st_size, "md5": job["md5"]}, ensure_ascii=False) + "\n")
-        entry = {"identifier": job["identifier"], "file": media.name, "md5": job["md5"],
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        entry = {"identifier": job["identifier"], "file": name, "md5": job["md5"],
                  "uploaded": time.time(), "next_check": time.time() + VERIFY_FIRST,
-                 "job_path": str(path), "job": {k: v for k, v in job.items() if k != "error"}}
+                 "job_path": str(path), "job": {k: v for k, v in job.items() if k not in ("error", "replace")}}
         _verify_queue(cfg, lambda q: q.__setitem__(str(media), entry))
         path.unlink()
         lock_path(path).unlink(missing_ok=True)

@@ -23,15 +23,17 @@ def no_progress(sent, total):
 
 @pytest.fixture
 def uploads(monkeypatch):
-    """Replace ia_upload; set .error to make uploads fail."""
-    u = SimpleNamespace(error=None, names=[])
+    """Replace ia_upload; set .error to make uploads fail. .files is what IA lists in the item
+    before the upload (None = lookup failed)."""
+    u = SimpleNamespace(error=None, names=[], files={})
 
-    def ia_upload(cfg, identifier, media, meta, progress, md5):
-        u.names.append(media.name)
+    def ia_upload(cfg, identifier, media, meta, progress, md5, name):
+        u.names.append(name)
         if u.error:
             raise RuntimeError(u.error)
 
     monkeypatch.setattr(twrec.ia, "ia_upload", ia_upload)
+    monkeypatch.setattr(twrec.ia, "ia_remote_files", lambda identifier: u.files)
     return u
 
 
@@ -124,6 +126,73 @@ def test_upload_retry_leaves_a_job_locked_by_another_process_alone(
     assert uploads.names == []
 
 
+# ───────────── files that are already on IA ─────────────
+
+NAME = "foo-2026-01-02.ts"
+ALT_NAME = f"foo-2026-01-02_{MD5[:8]}.ts"
+
+
+@pytest.mark.parametrize("other", ["0" * 32, ""])  # "": IA lists it, but without an MD5
+def test_a_different_file_on_ia_is_never_overwritten(
+        make_cfg, make_job, clock, uploads, monkeypatch, other):
+    cfg = make_cfg(ia="keep_hours = 0")
+    path = make_job(cfg)
+    uploads.files = {NAME: other}
+    uploads.error = "boom"
+    assert twrec.ia.process_job(cfg, path, no_progress)
+    uploads.error = None
+    assert twrec.ia.process_job(cfg, path, no_progress, retry=True)
+    assert uploads.names == [ALT_NAME] * 2  # a retry uses the same name
+
+    ((key, entry),) = twrec.jobs._verify_queue(cfg).items()
+    assert (Path(key).name, entry["file"]) == (NAME, ALT_NAME)  # the local file is not renamed
+    (record,) = twrec.util.read_jsonl(cfg.base / "uploaded.jsonl")
+    assert (record["file"], record["uploaded_as"]) == (NAME, ALT_NAME)
+
+    # What gets verified is the uploaded file, not the one that was there before
+    checked = []
+    monkeypatch.setattr(twrec.ia, "ia_remote_md5", lambda ident, name: checked.append(name) or MD5)
+    twrec.ia.maybe_verify(cfg, check_now=True)
+    assert checked == [ALT_NAME]
+    assert not Path(key).exists()
+
+
+def test_nothing_is_uploaded_if_both_names_are_taken(make_cfg, make_job, clock, uploads):
+    cfg = make_cfg()
+    path = make_job(cfg)
+    uploads.files = {NAME: "0" * 32, ALT_NAME: "1" * 32}
+    assert twrec.ia.process_job(cfg, path, no_progress)
+    assert uploads.names == []
+    assert load(path)["status"] == "failed" and (path.parent / NAME).exists()
+
+
+def test_upload_waits_until_ia_can_be_checked(make_cfg, make_job, clock, uploads):
+    cfg = make_cfg()
+    path = make_job(cfg)
+    uploads.files = None
+    assert twrec.ia.process_job(cfg, path, no_progress)
+    job = load(path)
+    assert uploads.names == []
+    assert (job["status"], job["next_try"]) == ("failed", clock.now + 300)
+    assert (path.parent / NAME).exists()
+
+    uploads.files = {}
+    assert twrec.ia.process_job(cfg, path, no_progress, retry=True)
+    assert uploads.names == [NAME]
+
+
+@pytest.mark.parametrize("files", [{NAME: MD5}, {NAME: "0" * 32, ALT_NAME: MD5}])
+def test_file_that_is_already_on_ia_is_not_uploaded_again(make_cfg, make_job, clock, uploads, files):
+    cfg = make_cfg()
+    path = make_job(cfg)
+    uploads.files = files
+    assert twrec.ia.process_job(cfg, path, no_progress)
+    assert uploads.names == [] and not path.exists()
+    ((key, entry),) = twrec.jobs._verify_queue(cfg).items()
+    assert files[entry["file"]] == MD5
+    assert Path(key).exists() and not entry.get("verified")  # still verified and kept as usual
+
+
 # ───────────── HTTP retries ─────────────
 
 
@@ -145,12 +214,14 @@ def put(monkeypatch, tmp_path, make_cfg, clock):
             result = results[min(run.calls, len(results) - 1)]
             run.calls += 1
             assert headers["Content-MD5"] == MD5
+            assert headers["x-archive-keep-old-version"] == "1"
+            assert url.endswith("/item/b.ts")  # the given name, not the local one
             if isinstance(result, Exception):
                 raise result
             return result
 
         monkeypatch.setattr(requests, "put", fake_put)
-        twrec.ia.ia_upload(cfg, "item", media, {"title": "t"}, no_progress, MD5)
+        twrec.ia.ia_upload(cfg, "item", media, {"title": "t"}, no_progress, MD5, "b.ts")
 
     return run
 
@@ -230,8 +301,32 @@ def test_md5_mismatch_keeps_the_file_and_uploads_it_again(uploaded, clock, remot
     job = load(path)
     assert (job["status"], job["attempts"], job["file"]) == ("ready", 0, media.name)
 
+    uploads.files = {media.name: "0" * 32}
     assert twrec.ia.process_job(cfg, path, no_progress)
     assert uploads.names == [media.name] * 2  # same name, so it replaces the bad copy on IA
+    (entry,) = twrec.jobs._verify_queue(cfg).values()
+    assert "replace" not in entry["job"]  # that was only for this upload
+
+
+def test_md5_mismatch_does_not_replace_a_file_that_changed_since(uploaded, clock, remote, uploads):
+    cfg, path, media = uploaded("keep_hours = 0")
+    remote.md5 = "0" * 32
+    twrec.ia.maybe_verify(cfg, check_now=True)
+    uploads.files = {media.name: "1" * 32}
+    assert twrec.ia.process_job(cfg, path, no_progress)
+    assert uploads.names == [media.name, ALT_NAME]
+
+
+def test_bad_copy_under_the_alternative_name_is_replaced(make_cfg, make_job, clock, remote, uploads):
+    cfg = make_cfg()
+    path = make_job(cfg)
+    uploads.files = {NAME: "1" * 32}
+    assert twrec.ia.process_job(cfg, path, no_progress)
+    remote.md5 = "0" * 32
+    twrec.ia.maybe_verify(cfg, check_now=True)
+    uploads.files[ALT_NAME] = "0" * 32
+    assert twrec.ia.process_job(cfg, path, no_progress)
+    assert uploads.names == [ALT_NAME] * 2
 
 
 def test_verified_copy_is_kept_when_deletion_is_off(uploaded, clock, remote):
@@ -315,3 +410,17 @@ def test_remote_md5_lookup_failure_is_not_reported_as_missing(monkeypatch):
 
     monkeypatch.setattr(requests, "get", fail)
     assert twrec.ia.ia_remote_md5("item", "a.ts") is None
+
+
+@pytest.mark.parametrize("body, expected", [
+    ({"result": [{"name": "a.ts", "md5": "ABC"}, {"name": "item_files.xml"}]}, {"a.ts": "abc", "item_files.xml": ""}),
+    ({"error": "Couldn't locate item 'item'"}, {}),  # IA's answer (with status 200) for an item that does not exist
+    ({"error": "Internal error"}, None),
+    ({}, None),
+    ({"result": None}, None),
+    ([], None),
+])
+def test_remote_file_list(monkeypatch, body, expected):
+    r = SimpleNamespace(raise_for_status=lambda: None, json=lambda: body)
+    monkeypatch.setattr(requests, "get", lambda *a, **k: r)
+    assert twrec.ia.ia_remote_files("item") == expected

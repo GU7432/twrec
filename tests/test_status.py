@@ -97,7 +97,7 @@ def test_job_is_listed_exactly_once_while_remuxing_and_uploading(
         tmp.write_bytes(src.read_bytes())
         return tmp
 
-    def ia_upload(cfg, identifier, media, meta, progress, md5):
+    def ia_upload(cfg, identifier, media, meta, progress, md5, name):
         look("started")
         size = media.stat().st_size
         progress(size // 2, size)
@@ -105,6 +105,7 @@ def test_job_is_listed_exactly_once_while_remuxing_and_uploading(
 
     monkeypatch.setattr(twrec.jobs, "remux", remux)
     monkeypatch.setattr(twrec.ia, "ia_upload", ia_upload)
+    monkeypatch.setattr(twrec.ia, "ia_remote_files", lambda identifier: {})
     watcher.worker()
 
     out, page = seen["remuxing"]
