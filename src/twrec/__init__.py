@@ -1076,8 +1076,8 @@ class Watcher:
 
 
 # ───────────────────────── Status page ─────────────────────────
-# Read-only: only reads state.json / job sidecars / history.jsonl / uploaded.jsonl and never
-# touches recording. Listens on 127.0.0.1 by default; to expose it, use a tunnel such as
+# Read-only: only reads state.json / verify.json / derive.json / job sidecars / history.jsonl /
+# uploaded.jsonl and file sizes; never touches recordings and never serves their contents. Listens on 127.0.0.1 by default; to expose it, use a tunnel such as
 # `tailscale serve` instead of opening a port.
 
 NET_SKIP = ("lo", "tailscale", "docker", "veth", "br-", "virbr", "wg")
@@ -1185,6 +1185,21 @@ def web_snapshot(cfg: Config) -> dict:
     }
 
 
+def web_files(cfg: Config) -> dict:
+    """Same entries and states as `twrec files`. Only file names are exposed, not full paths."""
+    now = time.time()
+    files = []
+    for e in local_files(cfg):
+        f = {"login": e["login"], "date": e["date"], "file": e["path"].name, "size": e["size"],
+             "status": e["status"], "identifier": e["identifier"]}
+        if e["status"] == "failed":
+            job = e["job"]
+            f.update(error=str(job.get("error", ""))[:200], attempts=job.get("attempts", 0),
+                     next_try_in=max(0, job.get("next_try", 0) - now))
+        files.append(f)
+    return {"files": files}
+
+
 def parse_listen(s: str) -> tuple[str, int]:
     host, _, port = str(s).rpartition(":")
     if not port.isdigit():
@@ -1193,14 +1208,16 @@ def parse_listen(s: str) -> tuple[str, int]:
 
 
 def serve_web(cfg: Config, host: str, port: int) -> None:
+    api = {"/api/state": web_snapshot, "/api/files": web_files}
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             path = self.path.split("?", 1)[0]
-            if path == "/api/state":
+            if path in api:
                 try:
-                    body = json.dumps(web_snapshot(cfg), ensure_ascii=False).encode()
+                    body = json.dumps(api[path](cfg), ensure_ascii=False).encode()
                 except Exception as e:
-                    log.exception("Failed to build status snapshot")
+                    log.exception("Failed to build %s", path)
                     self.send_error(500, str(e))
                     return
                 ctype = "application/json; charset=utf-8"
@@ -1259,6 +1276,10 @@ td.r,th.r{text-align:right}.ell{max-width:340px;overflow:hidden;text-overflow:el
 .empty{padding:14px;color:var(--mut);background:var(--card);border:1px dashed var(--line);border-radius:10px}
 a{color:var(--acc);text-decoration:none}
 .chip{display:inline-flex;align-items:center;gap:6px}
+.filters{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:8px}
+.filters select,.filters input{font:inherit;font-size:13px;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:3px 6px;color-scheme:light dark}
+.scroll{max-height:480px;overflow:auto}
+tr.grp td{background:var(--bg);font-weight:600}tr.grp .mut{font-weight:400}
 </style></head><body><main>
 <header><h1>twrec</h1><span id="run" class="pill"></span><span id="upd" class="mut num"></span></header>
 <div class="tiles">
@@ -1271,6 +1292,14 @@ a{color:var(--acc);text-decoration:none}
 <h2>Recording</h2><div id="recs"></div>
 <h2>Other channels</h2><div id="others" class="chips"></div>
 <h2>Uploads</h2><div id="upload"></div>
+<h2>Files on disk</h2>
+<div class="filters">
+ <select id="f-ch" aria-label="Channel"><option value="">All channels</option></select>
+ <label class="mut">From <input type="date" id="f-from"></label>
+ <label class="mut">To <input type="date" id="f-to"></label>
+ <span id="f-sum" class="mut num"></span>
+</div>
+<div id="files" class="scroll"></div>
 <h2>History</h2><div id="hist"></div>
 </main><script>
 const $=id=>document.getElementById(id);
@@ -1325,7 +1354,35 @@ async function tick(){
  $("hist").innerHTML=s.history.length?`<table><tr><th>Ended</th><th>Channel</th><th>Title</th><th class="r">Duration</th><th class="r">Size</th><th class="r">Avg</th><th>Upload</th></tr>${s.history.map(h=>{const[l,c]=ST[h.upload]||["–",""];
   return`<tr><td class="num">${D(h.end)}</td><td>${esc(h.login)}</td><td class="ell" title="${esc(h.title)}">${esc(h.title)}<div class="mut ell">${esc(h.file)}</div></td><td class="r num">${T(h.duration)}</td><td class="r num">${B(h.size)}</td><td class="r num">${h.duration?R(h.size/h.duration):"–"}</td><td>${h.upload==="uploaded"?`<a class="tag ok" href="https://archive.org/details/${esc(h.identifier)}" target="_blank">${l}</a>`:`<span class="tag ${c}" title="${esc(h.error||"")}">${l}</span>`}</td></tr>`}).join("")}</table>`:`<div class="empty">No history yet (only recordings finished by this version are logged)</div>`;
 }
+// Files on disk: same list and states as `twrec files`. Polled less often because it scans the disk.
+const FC={recording:"wait",remuxing:"wait",uploading:"wait",queued:"wait",failed:"bad",missing:"bad"};
+let files=null;
+function drawFiles(){
+ if(!files)return;
+ const sel=$("f-ch"),logins=[...new Set(files.map(f=>f.login))],cur=sel.value;
+ if(cur&&!logins.includes(cur))logins.push(cur); // keep the chosen filter even if its last file is gone
+ const key=logins.join();
+ if(sel.dataset.key!==key){sel.dataset.key=key;
+  sel.innerHTML=`<option value="">All channels</option>`+logins.map(l=>`<option value="${esc(l)}">${esc(l)}</option>`).join("");sel.value=cur}
+ const from=$("f-from").value,to=$("f-to").value;
+ const list=files.filter(f=>(!cur||f.login===cur)&&(!from||f.date>=from)&&(!to||f.date<=to));
+ const sum=a=>`${a.length} file${a.length===1?"":"s"} · ${B(a.reduce((n,f)=>n+f.size,0))}`;
+ $("f-sum").textContent=sum(list);
+ const groups={};list.forEach(f=>(groups[f.login]??=[]).push(f));
+ $("files").innerHTML=list.length?`<table><tr><th>Date</th><th>File</th><th class="r">Size</th><th>Status</th><th>Item</th></tr>${Object.entries(groups).map(([login,a])=>
+  `<tr class="grp"><td colspan="5">${esc(login)} <span class="mut num">${sum(a)}</span></td></tr>`+a.map(f=>{
+   const up=f.status.startsWith("uploaded"),c=up?"ok":FC[f.status]||"";
+   const item=up&&f.identifier?`<a href="https://archive.org/details/${esc(f.identifier)}" target="_blank">${esc(f.identifier)}</a>`:esc(f.identifier);
+   return`<tr><td class="num" style="white-space:nowrap">${esc(f.date)}</td><td class="ell" title="${esc(f.file)}">${esc(f.file)}</td><td class="r num" style="white-space:nowrap">${B(f.size)}</td><td><span class="tag ${c}">${esc(f.status)}${f.status==="failed"?` · attempt ${f.attempts} · retry in ${Math.ceil(f.next_try_in/60)} min`:""}</span>${f.error?`<div class="mut ell" title="${esc(f.error)}">${esc(f.error)}</div>`:""}</td><td>${item}</td></tr>`}).join("")).join("")}</table>`
+  :`<div class="empty">${files.length?"No recordings match the filter":"No recordings on disk"}</div>`;
+}
+async function tickFiles(){
+ try{const r=await fetch("api/files",{cache:"no-store"});if(!r.ok)throw 0;files=(await r.json()).files;drawFiles()}
+ catch(e){$("f-sum").textContent="Could not load files, retrying…"}
+}
+["f-ch","f-from","f-to"].forEach(i=>$(i).addEventListener("change",drawFiles));
 tick();setInterval(tick,2000);
+tickFiles();setInterval(tickFiles,10000);
 </script></body></html>
 """
 
@@ -1410,7 +1467,7 @@ def local_files(cfg: Config) -> list[dict]:
     """Every recording on disk (plus jobs whose file is missing), with its state, sorted by
     channel, date and name. Each entry: login, path, job_path, job, date, identifier, size, status."""
     opts = read_channel_opts(cfg.channels_file)
-    verify = {Path(k).resolve(): e for k, e in _verify_queue(cfg).items()} if cfg.base.exists() else {}
+    verify = {Path(k).resolve(): e for k, e in _verify_queue(cfg).items()} if cfg.verify_file.exists() else {}
     jobs = {(p.parent / j.get("file", "")).resolve(): (p, j) for p, j in list_jobs(cfg)}
     media = {f.resolve() for f in cfg.output_dir.glob("*/*")
              if f.suffix in MEDIA_SUFFIXES and not f.name.endswith(".part.mp4") and f.is_file()}
@@ -1419,12 +1476,16 @@ def local_files(cfg: Config) -> list[dict]:
         job_path, job = jobs.get(f, (None, None))
         v = verify.get(f)
         info = job or (v or {}).get("job") or {}
-        exists = f.exists()
-        st = f.stat() if exists else None
+        try:
+            st = f.stat()
+        except OSError:  # missing, or remuxed/deleted since it was listed
+            st = None
+            if not job:
+                continue
         login = info.get("login") or f.parent.name
         if job:
             status = job.get("status", "?")
-            if not exists:
+            if not st:
                 status = "missing"
             elif status in ("ready", "failed") and not opts.get(login, True):
                 status = "held"  # uploads off for this channel

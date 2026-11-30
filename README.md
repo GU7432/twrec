@@ -135,6 +135,8 @@ uv run twrec web 8787         # or run it separately; read-only, does not affect
 
 It shows which channels are recording, recorded duration, time since the stream went live, per-channel write speed and bitrate, machine-wide network up/down, free disk space, IA upload progress and speed, the upload queue with failure reasons, which channels have uploading off, and history (`history.jsonl`, one entry per finished file). The page refreshes every 2 seconds.
 
+**Files on disk** lists every local recording with the same date, size, state and item as `twrec files` (see the state table above), grouped by channel. You can filter by channel and date range; failed files also show the reason and when they will be retried. This list refreshes every 10 seconds. It is view only: files can't be downloaded, played or deleted from the page; use `twrec delete` to delete them.
+
 By default it listens on `127.0.0.1`, so only the local machine can open it. To view it from a phone or computer on the same LAN, listen on all interfaces:
 
 ```sh
