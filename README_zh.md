@@ -134,6 +134,7 @@ uv run twrec delete somechannel 2026-11-28 -y               # 不詢問直接刪
 
 - ffmpeg 轉檔失敗，或漏掉中途才出現的影片或聲音串流
 - mp4 和 `.ts` 的封包數不同，或無法檢查
+- 音訊格式（取樣率、聲道或 AAC profile）中途改變：mp4 只能記錄一種格式，播放時可能音調不對、聲音有空隙。不是 AAC 的音訊無法檢查，也會標成需要處理
 - 缺少 `ffmpeg` 或 `ffprobe`
 
 有問題的 mp4 會刪掉，`.ts` 會保留，而且**不會自動上傳、刪除或重試**，重新啟動或執行 `twrec upload --retry` 也一樣。原因會顯示在 log、`twrec status`、`twrec files` 和狀態網頁。其他檔案不受影響，同一個 item 的 derive 也不會等它。轉檔途中停止 twrec 不算失敗，之後會再試（但第三次被中斷就算失敗）。

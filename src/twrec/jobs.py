@@ -257,8 +257,73 @@ def check_replacement(mp4: Path) -> None:
         raise ValueError(f"{mp4.name} does not have both video and audio")
 
 
+def read_adts(f) -> Counter:
+    """Count the frames of an ADTS stream by their format: (profile, sample rate index, channel configuration).
+    Raises ValueError if anything in it is not a complete frame."""
+    formats = Counter()
+    buf = b""
+    while chunk := f.read(1 << 20):
+        buf += chunk
+        i = 0
+        while len(buf) - i >= 7:  # the size of the header
+            b1, b2, b3, b4, b5 = buf[i + 1:i + 6]
+            size = (b3 & 3) << 11 | b4 << 3 | b5 >> 5
+            if buf[i] != 0xFF or b1 & 0xF6 != 0xF0 or size < 7:
+                raise ValueError("cannot check the audio format: invalid ADTS header")
+            if i + size > len(buf):
+                break
+            formats[b2 >> 6, b2 >> 2 & 15, (b2 & 1) << 2 | b3 >> 6] += 1
+            i += size
+        buf = buf[i:]
+    if buf:
+        raise ValueError("cannot check the audio format: incomplete ADTS frame")
+    return formats
+
+
+def check_audio_format(src: Path, packets: int) -> None:
+    """Raise OSError or ValueError unless each audio stream of src has the same format from start to end.
+
+    In a .ts every AAC frame states its format, but an mp4 only has one for the whole stream, from its
+    start. So after e.g. a change from 48 to 44.1 kHz, the mp4 plays at the wrong pitch, with gaps.
+    ffmpeg does not mind, and the packets are all there. Only AAC can be checked; anything else fails.
+    packets is the number of audio packets in src: a read error would look like the end of the file."""
+    r = subprocess.run(["ffprobe", "-v", "quiet", "-select_streams", "a", "-show_entries", "stream=index",
+                        "-of", "json", "-i", str(src)], capture_output=True, text=True)
+    check_exit("ffprobe", r.returncode)
+    frames = 0
+    for stream in json.loads(r.stdout)["streams"]:
+        with subprocess.Popen(  # this only extracts the audio frames, without decoding them
+            ["ffmpeg", "-nostdin", "-loglevel", "quiet", "-i", str(src), "-map", f"0:{stream['index']}",
+             "-c", "copy", "-f", "adts", "pipe:1"], stdout=subprocess.PIPE,
+        ) as p:
+            try:
+                formats, error = read_adts(p.stdout), None
+            except ValueError as e:
+                formats, error = Counter(), e
+                while p.stdout.read(1 << 20):
+                    pass  # let ffmpeg finish, so that its exit status is its own
+        check_exit("ffmpeg (checking the audio format)", p.returncode)
+        if error:
+            raise error
+        if len(formats) > 1:
+            raise ValueError("the audio format changes mid-file, which an mp4 cannot store: "
+                             + ", ".join(f"{describe_adts(*k)} ({n} frames)" for k, n in formats.items()))
+        frames += formats.total()
+    if frames != packets:
+        raise ValueError(f"cannot check the audio format: read {frames} of {packets} frames")
+
+
+ADTS_RATES = (96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350)
+
+
+def describe_adts(profile: int, rate: int, channels: int) -> str:
+    hz = f"{ADTS_RATES[rate]} Hz" if rate < len(ADTS_RATES) else f"unknown sample rate {rate}"
+    return f"AAC profile {profile + 1}, {hz}, channel configuration {channels}"
+
+
 def check_remux(src: Path, dst: Path) -> None:
-    """Raise OSError or ValueError unless dst has every packet of src, and is safely on disk.
+    """Raise OSError or ValueError unless dst has every packet of src, its audio can be stored in an
+    mp4, and dst is safely on disk.
 
     ffmpeg's exit status is not enough: it is 0 even if reading src failed half-way. Its -xerror and
     comparing durations are no use: lost packets and timestamp jumps (filtered ads) are normal in a
@@ -267,6 +332,7 @@ def check_remux(src: Path, dst: Path) -> None:
     want, got = count_packets(src), count_packets(dst)
     if not want or want != got:
         raise ValueError(f"packets do not match: {dict(want)} in {src.name}, {dict(got)} in the mp4")
+    check_audio_format(src, want["audio"])
     fsync_path(dst)
 
 

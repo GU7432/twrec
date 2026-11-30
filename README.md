@@ -134,6 +134,7 @@ With `remux_mp4 = true`, a recording needs attention if it could not be remuxed 
 
 - ffmpeg failed, or left out a video or audio stream that starts mid-file
 - the mp4 and the `.ts` do not have the same number of packets, or this could not be checked
+- the audio format (sample rate, channels or AAC profile) changes mid-file: an mp4 can only store one, so it could play at the wrong pitch and with gaps. Audio that is not AAC cannot be checked
 - `ffmpeg` or `ffprobe` is missing
 
 The mp4 is discarded. The `.ts` is kept, and it is **not uploaded, deleted or tried again by itself**, not even after a restart or by `twrec upload --retry`. The reason is in the log, `twrec status`, `twrec files` and on the status page. Other files are not affected, and the item's derive does not wait for this one. Stopping twrec during a remux is not a failure: the remux is tried again later (but the third time it is interrupted counts as a failure).

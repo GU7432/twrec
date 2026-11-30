@@ -1,10 +1,12 @@
 """Finalizing (naming), remuxing (including recovery after an interruption at any point) and `twrec resolve`."""
 
+import io
 import os
 import shutil
 import signal
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -54,11 +56,12 @@ def ffmpeg(monkeypatch):
     def count_packets(path):
         if not state.probe_ok:
             raise ValueError("ffprobe failed")
-        return {"video": path.stat().st_size}
+        return Counter(video=path.stat().st_size)
 
     monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(twrec.jobs, "count_packets", count_packets)
+    monkeypatch.setattr(twrec.jobs, "check_audio_format", lambda src, packets: None)
     return state
 
 
@@ -650,6 +653,85 @@ def test_real_ffmpeg_streams_that_start_mid_file(make_cfg, make_job, caplog, end
     assert name == ("foo-2026-01-02.ts" if kept else "foo-2026-01-02.mp4")
     if kept:
         assert (path.parent / name).read_bytes() == data
+
+
+# (ffmpeg options for each part, what the reason must mention; None = remuxed as usual)
+@needs_ffmpeg
+@pytest.mark.parametrize("parts, reason", [
+    ([["-ar", "48000"]] * 3, None),
+    ([["-ar", "48000"], ["-ar", "44100"]], ["48000 Hz", "44100 Hz"]),
+    ([["-ar", "48000"], ["-ar", "44100"], ["-ar", "48000"]], ["48000 Hz", "44100 Hz"]),  # both ends are the same
+    ([["-ac", "1"], ["-ac", "2"]], ["channel configuration 1", "channel configuration 2"]),
+    ([["-an"]], None),
+    ([["-c:a", "mp2"]], ["checking the audio format"]),  # not AAC, so it cannot be checked
+], ids=["no change", "new sample rate", "new sample rate in the middle", "mono to stereo", "no audio", "not AAC"])
+def test_real_ffmpeg_audio_format_changes(make_cfg, make_job, parts, reason):
+    cfg = make_cfg("remux_mp4 = true")
+    path = make_job(cfg)
+    src = path.parent / load(path)["file"]
+    data = b"".join(make_ts(path.parent / "part.tmp.ts", "-output_ts_offset", str(2 * i), *args, seconds=2)
+                    for i, args in enumerate(parts))
+    (path.parent / "part.tmp.ts").unlink()
+    src.write_bytes(data)
+    assert twrec.jobs.remux_only(cfg, path)
+    job = load(path)
+    if reason is None:
+        assert (job["status"], media_names(path.parent)) == ("ready", ["foo-2026-01-02.mp4"])
+    else:
+        assert (job["status"], media_names(path.parent)) == ("attention", ["foo-2026-01-02.ts"])
+        assert all(text in job["error"] for text in reason)
+        assert (path.parent / job["file"]).read_bytes() == data
+
+
+@needs_ffmpeg
+def test_every_audio_stream_is_checked(tmp_path):
+    for name, second in (("a", "48000"), ("b", "44100")):  # only the second audio stream changes
+        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine", "-t", "2",
+                        "-map", "0", "-map", "0", "-c:a", "aac", "-ar:a:0", "48000", "-ar:a:1", second,
+                        str(tmp_path / f"{name}.ts")], check=True)
+    a, b = ((tmp_path / f"{name}.ts").read_bytes() for name in "ab")
+    src = tmp_path / "rec.ts"
+    for data, ok in ((a + a, True), (a + b, False)):
+        src.write_bytes(data)
+        packets = twrec.jobs.count_packets(src)["audio"]
+        if ok:
+            twrec.jobs.check_audio_format(src, packets)
+        else:
+            with pytest.raises(ValueError, match="changes mid-file.*44100 Hz"):
+                twrec.jobs.check_audio_format(src, packets)
+
+
+@needs_ffmpeg
+def test_audio_format_is_not_accepted_if_only_part_of_it_was_read(tmp_path):
+    src = tmp_path / "rec.ts"
+    make_ts(src)
+    packets = twrec.jobs.count_packets(src)["audio"]
+    twrec.jobs.check_audio_format(src, packets)
+    with pytest.raises(ValueError, match=f"read {packets} of {packets + 1} frames"):
+        twrec.jobs.check_audio_format(src, packets + 1)
+
+
+def adts_frame(size, rate=3):
+    return bytes([0xFF, 0xF1, 1 << 6 | rate << 2, 2 << 6 | size >> 11, size >> 3 & 0xFF, (size & 7) << 5 | 0x1F,
+                  0xFC]) + b"\xff" * (size - 7)
+
+
+class SmallReads(io.BytesIO):
+    """Returns a few bytes at a time, so that headers and frames are split between reads."""
+
+    def read(self, n=-1):
+        return super().read(5)
+
+
+@pytest.mark.parametrize("stream", [io.BytesIO, SmallReads])
+def test_read_adts(stream):
+    data = adts_frame(7) + adts_frame(300) + adts_frame(8191) + adts_frame(20, rate=4)
+    assert twrec.jobs.read_adts(stream(data)) == {(1, 3, 2): 3, (1, 4, 2): 1}
+    assert twrec.jobs.read_adts(stream(b"")) == {}
+    for bad, error in ((data[:-1], "incomplete"), (data + b"\xff", "incomplete"), (data + b"x" * 7, "invalid"),
+                       (adts_frame(300)[:100] + data, "invalid"), (adts_frame(7)[:4] + b"\0\x1f\xfc", "invalid")):
+        with pytest.raises(ValueError, match=error):
+            twrec.jobs.read_adts(stream(bad))
 
 
 @needs_ffmpeg
