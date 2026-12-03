@@ -15,6 +15,7 @@ import pytest
 import twrec.cli
 import twrec.ia
 import twrec.jobs
+import twrec.upload
 import twrec.util
 from conftest import MEDIA, load, media_names
 
@@ -359,12 +360,12 @@ def test_file_that_needs_attention_is_left_alone(make_cfg, make_job, ffmpeg, mon
     ffmpeg.ok = False
     uploads = []
     monkeypatch.setattr(twrec.ia, "ia_upload", lambda *a: uploads.append(a))
-    assert twrec.ia.process_job(make_cfg("remux_mp4 = true"), path, lambda *a: None)  # the remux fails here
+    assert twrec.upload.process_job(make_cfg("remux_mp4 = true"), path, lambda *a: None)  # the remux fails here
     assert_ts_kept(path)
     before = path.read_bytes()
     cfg = make_cfg(f"remux_mp4 = {remux_mp4}")
     for retry in (False, True):
-        assert not twrec.ia.process_job(cfg, path, lambda *a: None, retry=retry)
+        assert not twrec.upload.process_job(cfg, path, lambda *a: None, retry=retry)
     assert not twrec.jobs.remux_only(cfg, path)
     twrec.jobs.reset_interrupted(path)
     assert path.read_bytes() == before
@@ -377,7 +378,7 @@ def test_ts_whose_remux_failed_in_an_older_version_is_not_uploaded(make_cfg, mak
     path = make_job(cfg)
     twrec.jobs.finalize_job(cfg, path, load(path))
     twrec.util.write_json(path, {**load(path), "status": status, "remux_skipped": "foo-2026-01-02.ts"})
-    assert twrec.ia.process_job(cfg, path, lambda *a: None)
+    assert twrec.upload.process_job(cfg, path, lambda *a: None)
     assert_ts_kept(path)
     assert "remux_skipped" not in load(path) and ffmpeg.calls == 0
 
@@ -387,7 +388,7 @@ def test_stopping_twrec_during_a_remux_does_not_need_attention(make_cfg, make_jo
     cfg = make_cfg("remux_mp4 = true")
     path = make_job(cfg)
     ffmpeg.ok, ffmpeg.code = False, code
-    assert twrec.ia.process_job(cfg, path, lambda *a: None)  # would fail if it tried to upload the .ts
+    assert twrec.upload.process_job(cfg, path, lambda *a: None)  # would fail if it tried to upload the .ts
     assert load(path)["status"] == "ready" and media_names(path.parent) == ["foo-2026-01-02.ts"]
     ffmpeg.ok = True
     assert twrec.jobs.remux_only(cfg, path)
@@ -435,7 +436,7 @@ def resolve(cfg, file="foo-2026-01-02", use=None, upload_ts=False):
 
 def assert_queued(path, file):
     job = load(path)
-    assert (job["status"], job["file"], job["attempts"]) == ("ready", file, 0)
+    assert (job["status"], job["file"]) == ("ready", file) and "attempts" not in job
     assert "error" not in job
     assert job["identifier"] == "foo-2026-01-02" and job["metadata"]["title"]
 
@@ -471,7 +472,7 @@ def test_resolve_upload_ts(attention, ffmpeg, monkeypatch):
     monkeypatch.setattr(twrec.ia, "ia_remote_files", lambda identifier: {})
     monkeypatch.setattr(twrec.ia, "ia_upload", lambda *a: names.append(a[-1]))
     assert not twrec.jobs.remux_only(cfg, path)
-    assert twrec.ia.process_job(cfg, path, lambda *a: None)
+    assert twrec.upload.process_job(cfg, path, lambda *a: None)
     assert names == ["foo-2026-01-02.ts"] and ffmpeg.calls == calls
     (entry,) = twrec.jobs._verify_queue(cfg).values()
     assert entry["job"]["upload_ts"]  # so it is not remuxed if it must be uploaded again

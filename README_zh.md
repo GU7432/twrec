@@ -2,11 +2,11 @@
 
 [English](README.md) | 繁體中文
 
-Twitch 直播監控錄製，錄完自動上傳 Internet Archive。純 CLI，以 Python 撰寫（`src/twrec/`）。
+Twitch 直播監控錄製，錄完自動上傳 Internet Archive 和／或 YouTube。純 CLI，以 Python 撰寫（`src/twrec/`）。
 
 - 開播檢測：Twitch GQL 批次查詢（做法取自 [biliup](https://github.com/biliup/biliup)），一次最多 30 個頻道
 - 錄製：streamlink（內建 Twitch 廣告過濾），可選擇分段
-- 上傳：直接打 IA S3 API；失敗會以指數退避重試，重啟後也會接續上傳
+- 上傳：直接打 IA S3 API 與 YouTube Data API；每個[上傳目標](#上傳目標與-youtube)分開追蹤，失敗會以指數退避重試，重啟後也會接續上傳
 - 依賴：`streamlink`；除非設定 `remux_mp4 = false`，否則也需要 `ffmpeg`（含 `ffprobe`；錄完後無損轉 mp4，沒開上傳的頻道也會轉。確認 mp4 內容完整後才會刪除 `.ts`，否則會標成[需要處理](#轉檔失敗時)）
 
 ## 使用
@@ -25,8 +25,9 @@ uv run twrec run              # 前景監控，Ctrl+C 停止（會等 streamlink
 uv run twrec status           # 頻道/錄製中/上傳進度/失敗佇列
 uv run twrec ls | add | rm    # 管理頻道，執行中的 run 會在下次檢查時套用
 uv run twrec check [頻道…]    # 單次檢查是否開播
-uv run twrec upload [--retry] # 只上傳佇列中的檔案（搭配 run --no-upload）
-uv run twrec set-upload on|off 頻道…  # 個別頻道的上傳開關，見下方
+uv run twrec upload [--retry] [-t 目標]  # 只上傳佇列中的檔案（搭配 run --no-upload）
+uv run twrec set-upload on|off [-t 目標] 頻道…  # 個別頻道的上傳開關，見下方
+uv run twrec auth [youtube]   # 查看哪些上傳目標可用／授權 YouTube
 uv run twrec files [頻道…]    # 列出本機所有錄製檔與狀態，見下方
 uv run twrec delete 頻道 日期|檔名…  # 刪除本機錄製檔，見下方
 uv run twrec resolve 檔案 …   # 處理轉 mp4 失敗的檔案，見下方
@@ -57,6 +58,7 @@ other no-upload   # 只錄不上傳
 - 執行中的 run 會立即套用；正在上傳的那個檔案會傳完，之後的檔案才留在本機
 - `twrec upload` 也會跳過這些頻道；`twrec status` 與狀態網頁會把它們的檔案顯示為「Not uploading」
 - 狀態網頁只顯示開關狀態，要切換請用 CLI 或改 `channels.txt`
+- 只想對某頻道關掉其中一個目標（例如 YouTube），見[上傳目標與 YouTube](#上傳目標與-youtube)
 
 ## 之後再上傳沒上傳的檔案
 
@@ -103,11 +105,12 @@ somechannel
 | `recording` | 錄製中 |
 | `remuxing` / `uploading` | 正在轉 mp4／正在上傳 |
 | `queued` | 等待上傳 |
-| `failed` | 上傳失敗，稍後自動重試 |
+| `failed` | 所有還要上傳的目標都失敗了，稍後自動重試 |
 | `attention` | 轉 mp4 失敗，留在本機，等你[處理](#轉檔失敗時) |
 | `held` | 該頻道關閉上傳，留在本機 |
 | `uploaded, verifying` | 已上傳，等 IA 列出檔案以比對 MD5 |
 | `uploaded, auto-delete in N h` | 已上傳並驗證，N 小時後自動刪除本機檔 |
+| `uploaded, problem` | 目標收到了但不會保留（例如 YouTube 拒絕了影片），本機檔保留 |
 | `local only` | 不在任何佇列裡（例如 `delete_after_upload = false` 時已上傳完成的檔案） |
 | `missing` | 有 `*.job.json` 但媒體檔不見了 |
 
@@ -152,6 +155,63 @@ uv run twrec resolve somechannel-2026-11-28 --upload-ts        # 直接上傳 .t
 - **使用 `--use` 時，要自己確認 mp4 內容完整。** 程式只確認它是 mp4，而且有影片和聲音，不會和 `.ts` 比對，因為你可能重新編碼過。`.ts` 不會自動刪除，確認 mp4 沒問題後再自己刪。用 `twrec delete` 時，如果**省略副檔名**或指定日期，會連 mp4 一起刪掉，所以檔名要加上 `.ts`
 - 舊版轉檔失敗、但還沒上傳的檔案，也會標成需要處理
 - `remux_mp4 = false` 時照舊上傳 `.ts`；已經標成需要處理的檔案，還是要用上面的指令處理
+
+## 上傳目標與 YouTube
+
+一個錄製檔可以上傳到多個目標：Internet Archive（`[ia]`，預設開啟）與 YouTube（`[youtube]`，預設關閉）。每個目標的狀態分開記在錄製檔的 `*.job.json` 裡：一個失敗或在等待，不會卡住其他目標，失敗的目標也會各自重試。本機檔案只有在**所有**上傳過的目標都確認收到（IA：MD5；YouTube：處理完成），且距離最後一次上傳超過 `keep_hours` 後才會刪除。
+
+頻道會上傳到哪些目標：`config.toml` 中啟用的所有目標，扣掉該頻道關閉的：
+
+```sh
+uv run twrec set-upload off -t youtube somechannel   # 這個頻道只傳 IA
+uv run twrec set-upload on -t youtube somechannel
+uv run twrec add --no-upload -t ia somechannel       # 加入只傳 YouTube 的頻道
+uv run twrec upload -t youtube                       # 現在只處理 YouTube 的上傳
+uv run twrec auth                                    # 哪些目標可以上傳、不行的原因
+```
+
+在 `channels.txt` 寫成 `somechannel no-youtube` 或 `somechannel no-ia`（`no-upload` 仍是全部關閉）。
+
+- 啟用了但還沒設定好的目標（沒有金鑰、還沒授權）會被等待：檔案會為它保留，設定好後自動上傳。`twrec status`、`twrec auth` 與狀態網頁會顯示缺了什麼
+- 對某頻道關閉一個目標後，它的檔案不再為該目標保留，傳完其他目標就算完成。開啟目標只對還在佇列中的檔案有效，不會補傳已經傳完其他目標的檔案
+- `twrec status`、`twrec files` 與狀態網頁會分別顯示每個檔案在各目標的狀態，例如 `IA ✓ · YouTube failed`，並附上 IA item 與影片的連結
+
+### 設定 YouTube
+
+1. 在 [Google Cloud console](https://console.cloud.google.com/) 建立專案、啟用 **YouTube Data API v3**、設定 OAuth 同意畫面，並建立類型為**電腦版應用程式（Desktop app）**的 OAuth 用戶端
+2. **把同意畫面的發布狀態改成「正式版（In production）」**（自用不需要 Google 審查，授權時會看到「應用程式未經驗證」的警告）。維持「測試中（Testing）」的話，授權 7 天後就會失效
+3. 在 `config.toml` 的 `[youtube]` 填入 `enabled = true`、`client_id`、`client_secret`（或用 `YT_CLIENT_ID` / `YT_CLIENT_SECRET` 環境變數）
+4. 執行 `uv run twrec auth youtube`，用 YouTube 頻道的 Google 帳號開啟它印出的網址。沒有瀏覽器的機器可以在任何地方開：最後一頁（`http://127.0.0.1:…`）會打不開，把網址列上的網址複製貼回終端機即可。也可以轉發連接埠：`--port 8090` 配合 `ssh -L 8090:127.0.0.1:8090`
+5. 權杖存在 `youtube_token.json`（只有你能讀，請勿外流）。執行中的 `twrec run` 會自動套用
+
+```toml
+[youtube]
+enabled = true
+client_id = "….apps.googleusercontent.com"
+client_secret = "…"
+title = "{name} {date}{part_suffix} | {title}"   # 超過 100 字會被截斷
+description = "Twitch stream by {name} on {date}\n{title}"
+tags = ["{login}", "Twitch", "VOD"]
+category_id = "20"           # 20 = 遊戲
+privacy = "private"          # private / unlisted / public
+made_for_kids = false
+notify_subscribers = false
+```
+
+範本可用的變數與 IA 相同，另外多了 `{part}`（分段編號）與 `{part_suffix}`（` p2` 等，沒有分段編號的檔案為空）。每個檔案是一部影片：開了 `segment` 就是每段一部。
+
+上傳方式：
+
+- 以 64 MiB 為單位的可續傳上傳（resumable upload）。斷線後從 YouTube 已收到的位置接著傳；上傳工作階段存在 job 裡，重啟後也能續傳，已傳完的不會變成第二部影片
+- 上傳後每 30 分鐘確認一次 YouTube 是否處理完成。若 YouTube 拒絕（例如判定重複）或處理失敗，本機檔案會保留並標為 `uploaded, problem`，不會自動重傳；確認後用 `twrec delete` 刪除
+- 每日 API 配額用完（`quotaExceeded`）時，會等到太平洋時間午夜配額重置後再傳；`uploadLimitExceeded`（頻道本身的上傳上限）則等 6 小時
+
+需要知道的限制：
+
+- **沒通過 Google 稽核的 API 專案只能上傳私人影片**：不論 `privacy` 怎麼設，YouTube 都會把影片鎖成私人。要公開的話，請在 YouTube Studio 手動更改，或申請[稽核](https://support.google.com/youtube/contact/yt_api_form)
+- **配額**：每個專案每天有固定配額，每次上傳都會用掉一部分（扣多少曾經調整過，請看 Google 的配額計算機），同一專案的所有程式共用
+- 沒有完成[電話驗證](https://www.youtube.com/verify)的帳號不能上傳超過 15 分鐘的影片。影片最長 12 小時（或 256 GB），直播更長的話請用 `segment`
+- 上傳別人的直播前請確認著作權；Content ID 聲明與警告會算在你的頻道上
 
 ## 狀態網頁
 
@@ -201,13 +261,13 @@ ia upload <直播主>-<YYYY-MM-DD> <檔案.mp4> \
   效果等同 `ia upload item p1 p2 p3` 只在最後一個檔案 derive。待 derive 的 item 記錄在 `derive.json`，`twrec status` 看得到
 - **MD5 驗證**：上傳前先算出檔案的 MD5，並用 `Content-MD5` 送出，檔案在傳輸中損毀時 IA S3 會直接拒收（等同 `ia upload --verify`）。
   上傳完成後，再用 metadata API 比對 IA 上的 MD5 和本機是否一致：上傳後 10 分鐘第一次檢查，之後每 30 分鐘檢查一次，直到 IA 列出該檔案為止。不一致的話會重新排入上傳
-- **本機保留**：`delete_after_upload = true` 時，本機檔案要等 MD5 驗證通過，而且距離上傳超過 `keep_hours`（預設 72 小時）才會刪除。等待驗證或刪除的檔案記錄在 `verify.json`，`twrec status` 看得到
+- **本機保留**：`delete_after_upload = true`（放在 `config.toml` 最上層；舊設定檔寫在 `[ia]` 裡也仍有效）時，本機檔案要等所有目標都驗證通過，而且距離最後一次上傳超過 `keep_hours`（預設 72 小時）才會刪除。等待驗證或刪除的檔案記錄在 `verify.json`，`twrec status` 看得到
 
 ## 其他檔案
 
 - `channels.txt`：頻道清單，一行一個（登入名或網址）；行尾加 `no-upload` 表示該頻道不上傳，`#` 之後是註解
 - `recordings/<頻道>/`：錄製中的檔案叫做 `rec_*.ts`，錄完才改名；旁邊的 `*.job.json` 記錄上傳狀態
-- `uploaded.jsonl`：上傳紀錄；`history.jsonl`：錄製紀錄；`twrec.log`：執行紀錄；`recordings/<頻道>/streamlink.log`：streamlink 輸出
+- `uploaded.jsonl`：上傳紀錄，每個檔案的每個目標各一筆；`youtube_token.json`：YouTube 授權（請勿外流）；`history.jsonl`：錄製紀錄；`twrec.log`：執行紀錄；`recordings/<頻道>/streamlink.log`：streamlink 輸出
 
 ## 注意
 

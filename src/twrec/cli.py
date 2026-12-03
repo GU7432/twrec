@@ -10,28 +10,32 @@ import time
 from pathlib import Path
 
 from .config import (
-    Config,
     DEFAULT_CONFIG,
-    NO_UPLOAD,
+    TARGET_LABELS,
+    TARGETS,
+    Config,
+    off_token,
     parse_channel_line,
     parse_login,
     read_channel_opts,
     set_channel_upload,
 )
-from .ia import ia_ready, maybe_derive, maybe_verify, process_job
 from .jobs import (
     DATE_RE,
     Interrupted,
     _derive_queue,
     _verify_queue,
     delete_entry,
-    is_held,
+    describe_targets,
+    job_view,
     list_jobs,
     local_files,
     resolve_job,
+    verify_view,
     watcher_pid,
 )
 from .recorder import Twitch, Watcher
+from .upload import housekeeping, process_job, ready_targets, target_link, target_problem
 from .util import hms, human
 from .web import parse_listen, serve_web
 
@@ -51,6 +55,8 @@ def cmd_init(args) -> None:
 
 def cmd_add(args) -> None:
     cfg = Config(Path(args.config))
+    if getattr(args, "target", None) and not args.no_upload:
+        sys.exit("-t/--target goes with --no-upload: add --no-upload -t youtube CHANNEL")
     current = cfg.channels()
     new = []
     for c in args.channels:
@@ -65,9 +71,11 @@ def cmd_add(args) -> None:
         text = cfg.channels_file.read_text("utf-8") if cfg.channels_file.exists() else ""
         if text and not text.endswith("\n"):
             text += "\n"
-        suffix = f" {NO_UPLOAD}" if args.no_upload else ""
+        off = [off_token(t) for t in args.target or []] if args.no_upload and args.target else \
+            [off_token(None)] if args.no_upload else []
+        suffix = "".join(f" {t}" for t in off)
         cfg.channels_file.write_text(text + "".join(f"{l}{suffix}\n" for l in new), "utf-8")
-        print("Added: " + ", ".join(new) + (" (no upload)" if args.no_upload else "")
+        print("Added: " + ", ".join(new) + (f" ({', '.join(off)})" if off else "")
               + " (a running watcher picks this up on its next check)")
 
 
@@ -88,10 +96,23 @@ def cmd_rm(args) -> None:
     print("Removed: " + (", ".join(removed) or "(none)") + " (recordings in progress are not interrupted)")
 
 
+def channel_note(cfg: Config, login: str, opts: dict) -> str:
+    """'' for a channel uploaded to every target in use, else e.g. ' (no upload)' or ' (no YouTube)'."""
+    if not cfg.targets:
+        return ""
+    on = cfg.channel_targets(login, opts)
+    if not on:
+        return " (no upload)"
+    off = [TARGET_LABELS[t] for t in cfg.targets if t not in on]
+    return f" (no {', '.join(off)})" if off else ""
+
+
 def cmd_ls(args) -> None:
     cfg = Config(Path(args.config))
-    for c, up in read_channel_opts(cfg.channels_file).items():
-        print(c if up else f"{c}  (no upload)")
+    opts = read_channel_opts(cfg.channels_file)
+    for c in opts:
+        note = channel_note(cfg, c, opts)
+        print(f"{c} {note}" if note else c)
 
 
 def match_target(entry: dict, target: str) -> bool:
@@ -115,6 +136,8 @@ def print_files(entries: list[dict]) -> None:
         print(f"  {e['date']}  {e['path'].name:<36} {human(e['size']):>10}  {e['status']}{ident}")
         if e["status"] == "attention":
             print(f"      {e['job'].get('error', '')}")
+        elif e["targets"]:
+            print(f"      {describe_targets(e['targets'])}")
 
 
 def cmd_files(args) -> None:
@@ -138,9 +161,9 @@ def cmd_delete(args) -> None:
         sys.exit(f"Nothing matches for {login}: {' '.join(args.targets)} (see `twrec files {login}`)")
     print_files(entries)
     print(f"\n{len(entries)} file(s), {human(sum(e['size'] for e in entries))} — local files only; IA is not touched")
-    not_on_ia = [e for e in entries if e["job"] and e["status"] != "missing"]
-    if not_on_ia:
-        print(f"Warning: {len(not_on_ia)} of them are not uploaded to IA yet and will be lost")
+    not_uploaded = [e for e in entries if e["job"] and e["status"] != "missing"]
+    if not_uploaded:
+        print(f"Warning: {len(not_uploaded)} of them are not uploaded everywhere yet and will be lost")
     if args.dry_run:
         return
     if not args.yes:
@@ -191,13 +214,40 @@ def cmd_set_upload(args) -> None:
     for t in sorted(targets - set(opts)):
         print(f"Not in channel list: {t}")
     on = args.state == "on"
-    changed = set_channel_upload(cfg.channels_file, targets & set(opts), on)
+    where = TARGET_LABELS[args.target] if args.target else "upload"
+    if args.target and args.target not in cfg.targets:
+        print(f"Note: {where} is not enabled in {cfg.path.name}, so this only takes effect once it is")
+    changed = set_channel_upload(cfg.channels_file, targets & set(opts), on, args.target)
+    new = read_channel_opts(cfg.channels_file)
     for t in sorted(targets & set(opts)):
-        print(f"{t}: upload {'on' if on else 'off'}" + ("" if t in changed else " (unchanged)"))
+        print(f"{t}: {where} {'on' if on else 'off'}" + ("" if t in changed else " (unchanged)")
+              + channel_note(cfg, t, new))
     if changed:
         print("A running watcher applies this immediately" + (
             "; files kept locally will start uploading" if on else
-            "; the current upload finishes, later files stay local"))
+            "; the current upload finishes, later files are not uploaded there"))
+
+
+def cmd_auth(args) -> None:
+    cfg = Config(Path(args.config))
+    if args.target == "youtube":
+        from .youtube import authorize
+        authorize(cfg, args.port)
+        return
+    if args.target == "ia":
+        print("IA uses keys, not a login: put access_key and secret_key from "
+              "https://archive.org/account/s3.php in the [ia] section of the config")
+        return
+    for t in TARGETS:
+        why = target_problem(cfg, t)
+        state = "not enabled" if t not in cfg.targets else (f"waiting: {why}" if why else "ready")
+        extra = ""
+        if t == "youtube" and not why:
+            from .youtube import read_token
+            tok = read_token(cfg) or {}
+            if tok.get("channel_title"):
+                extra = f" (channel \"{tok['channel_title']}\")"
+        print(f"{TARGET_LABELS[t]:<8} {state}{extra}")
 
 
 def cmd_check(args) -> None:
@@ -222,15 +272,19 @@ def cmd_status(args) -> None:
             pass
     if pid:
         ago = time.time() - state.get("last_check", time.time())
+        on = state.get("targets", ["ia"] if state.get("upload_enabled") else [])  # older state.json: IA only
         print(f"Watcher: running (pid {pid}), last check {int(ago)}s ago, "
-              f"IA upload: {'on' if state.get('upload_enabled') else 'off'}")
+              f"uploading to: {', '.join(TARGET_LABELS.get(t, t) for t in on) or 'nowhere (uploads off)'}")
     else:
         print("Watcher: not running (start with `twrec run`)")
+    for t in cfg.targets:
+        if why := target_problem(cfg, t):
+            print(f"{TARGET_LABELS[t]} uploads waiting: {why}")
     print()
     opts = read_channel_opts(cfg.channels_file)
     chans = state.get("channels") or {c: {} for c in opts}
     for login, c in chans.items():
-        login = login if opts.get(login, True) else f"{login} (no upload)"
+        login = login + channel_note(cfg, login, opts)
         if c.get("recording"):
             f = Path(c["recording"])
             size = f.stat().st_size if f.exists() else 0
@@ -244,70 +298,81 @@ def cmd_status(args) -> None:
         else:
             print(f"  ?      {login}")
     up = state.get("upload")
-    jobs = list_jobs(cfg)
+    jobs = []
+    for _, j in list_jobs(cfg):
+        active = cfg.channel_targets(j.get("login"), opts)
+        jobs.append((j, active, *job_view(j, active)))
     print()
     if up and up.get("total"):
         pct = 100 * up["sent"] / up["total"]
-        print(f"Uploading: {up['file']}  {pct:.1f}%  ({human(up['sent'])} / {human(up['total'])})"
-              f"  → archive.org/details/{up['identifier']}")
-    held = [j for _, j in jobs if is_held(j, opts.get(j.get("login"), True))]
-    active = [j for _, j in jobs if j.get("status") in ("ready", "remuxing", "uploading")
-              and not (up and j.get("file") == up.get("file")) and j not in held]
-    waiting = [j for j in active if opts.get(j.get("login"), True)]
-    finishing = [j for j in active if j not in waiting]  # uploads were turned off, but this step still finishes
-    failed = [j for _, j in jobs if j.get("status") == "failed" and j not in held]
-    attention = [j for _, j in jobs if j.get("status") == "attention"]
+        target = up.get("target", "ia")
+        where = f"archive.org/details/{up['identifier']}" if target == "ia" else TARGET_LABELS.get(target, target)
+        print(f"Uploading: {up['file']}  {pct:.1f}%  ({human(up['sent'])} / {human(up['total'])})  → {where}")
+    current = [x for x in jobs if up and x[0].get("file") == up.get("file")]
+    held = [x for x in jobs if x[2] == "held"]
+    active = [x for x in jobs if x[2] in ("queued", "remuxing", "uploading") and x not in current]
+    waiting = [x for x in active if x[1]]
+    finishing = [x for x in active if not x[1]]  # uploads were turned off, but this step still finishes
+    failed = [x for x in jobs if x[2] == "failed"]
+    attention = [x[0] for x in jobs if x[2] == "attention"]
     if attention:
         print(f"Needs attention (not uploaded, see `twrec resolve -h`): {len(attention)}")
     for j in attention:
         print(f"  ! {j['file']}  {j.get('error', '')}")
     print(f"Queued: {len(waiting)}, failed (will retry): {len(failed)}, held locally (upload off): {len(held)}")
-    for j in waiting:
-        print(f"  · {j['file']}  → {j.get('identifier', '?')}")
+    for j, _, _, per in waiting:
+        print(f"  · {j['file']}  → {j.get('identifier', '?')}" + (f"  [{describe_targets(per)}]" if per else ""))
     pending = _derive_queue(cfg) if cfg.base.exists() else {}
     for ident, last in pending.items():
         wait = max(0, int(cfg.ia_derive_delay - (time.time() - last)))
         print(f"  ◇ {ident} awaiting derive ({'waiting for other files' if wait == 0 else f'in {wait // 60} min'})")
     for key, e in (_verify_queue(cfg) if cfg.base.exists() else {}).items():
-        if e.get("verified"):
-            hrs = max(0, (e["uploaded"] + cfg.ia_keep_hours * 3600 - time.time()) / 3600)
-            print(f"  ✓ {e['file']}  MD5 verified, local copy deleted in {hrs:.1f} h")
-        else:
-            print(f"  ? {e['file']}  uploaded, waiting for IA to list it to verify MD5")
-    for j in failed:
-        mins = max(0, int((j.get("next_try", 0) - time.time()) / 60))
-        print(f"  ✗ {j['file']}  failed {j.get('attempts')} time(s), retrying in {mins} min: "
-              f"{str(j.get('error', ''))[:120]}")
-    for j in finishing:
+        if Path(e["job_path"]).exists():
+            continue  # still has uploads to do: listed above
+        status, per = verify_view(cfg, e)
+        mark = "!" if "problem" in status else "✓" if "auto-delete" in status else "?"
+        print(f"  {mark} {Path(key).name}  {status}  [{describe_targets(per)}]")
+    for j, _, _, per in failed:
+        for t in per:
+            if t.get("status") != "failed":
+                continue
+            mins = max(0, int((t.get("next_try", 0) - time.time()) / 60))
+            print(f"  ✗ {j['file']}  {TARGET_LABELS.get(t['target'], t['target'])} failed {t.get('attempts')} "
+                  f"time(s), retrying in {mins} min: {str(t.get('error', ''))[:160]}")
+    for j, *_ in finishing:
         print(f"  … {j['file']}  ({j['status']}; uploads off for {j.get('login')})")
-    for j in held:
+    for j, *_ in held:
         print(f"  ‖ {j['file']}  (uploads off for {j.get('login')})")
 
 
 def cmd_upload(args) -> None:
     """Upload pending files without watching (pairs with `run --no-upload`)."""
     cfg = Config(Path(args.config))
-    if not ia_ready(cfg):
-        sys.exit(1)
+    only = [args.target] if args.target else None
+    ready = [t for t in ready_targets(cfg, {}) if only is None or t in only]
+    if not ready:
+        sys.exit("Nothing can be uploaded: " + ("; ".join(
+            f"{TARGET_LABELS[t]}: {target_problem(cfg, t) or 'ready'}" for t in cfg.targets)
+            or "no upload target is enabled in the config"))
 
     def progress(sent, total):
         print(f"\r  {100 * sent / total:5.1f}%  {human(sent)} / {human(total)}", end="", flush=True)
 
+    def on_start(job, size, target):
+        print(f"{job['file']} → {TARGET_LABELS[target]}")
+
     opts = read_channel_opts(cfg.channels_file)
     for path, job in list_jobs(cfg):
-        if not opts.get(job.get("login"), True):
-            continue  # uploads disabled for this channel
         # Never write `job` back here: it was read without the lock, and the watcher may have finished it since
-        process_job(cfg, path, progress, retry=args.retry)
-        print()
-    maybe_derive(cfg, force=True)  # derive immediately for items with nothing still recording
-    maybe_verify(cfg, check_now=True)
+        if process_job(cfg, path, progress, retry=args.retry, on_start=on_start, only=only, opts=opts):
+            print()
+    housekeeping(cfg, force=True)  # derive now for items with nothing left to upload, and verify
     if n := sum(job.get("status") == "attention" for _, job in list_jobs(cfg)):
         print(f"{n} file(s) need attention and were not uploaded (see `twrec status`)")
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(prog="twrec", description="Record Twitch live streams and upload them to the Internet Archive")
+    p = argparse.ArgumentParser(prog="twrec", description="Record Twitch live streams and upload them to the Internet Archive and/or YouTube")
     p.add_argument("-c", "--config", default="config.toml", help="config file path (default: ./config.toml)")
     p.add_argument("-v", "--verbose", action="store_true")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -320,11 +385,19 @@ def main() -> None:
     a = sub.add_parser("add", help="add channels")
     a.add_argument("channels", nargs="+")
     a.add_argument("--no-upload", action="store_true", help="record these channels without uploading")
+    a.add_argument("-t", "--target", choices=TARGETS, action="append",
+                   help="with --no-upload: only do not upload to this target (repeatable)")
     a.set_defaults(fn=cmd_add)
-    s = sub.add_parser("set-upload", help="turn uploads on/off per channel: set-upload on|off CHANNEL...")
+    s = sub.add_parser("set-upload", help="turn uploads on/off per channel: set-upload on|off [-t TARGET] CHANNEL...")
     s.add_argument("state", choices=["on", "off"])
     s.add_argument("channels", nargs="+")
+    s.add_argument("-t", "--target", choices=TARGETS, help="only this upload target (default: all)")
     s.set_defaults(fn=cmd_set_upload)
+    au = sub.add_parser("auth", help="show which upload targets are ready, or authorize one: auth youtube")
+    au.add_argument("target", nargs="?", choices=TARGETS)
+    au.add_argument("--port", type=int, default=0,
+                    help="port for the OAuth redirect on 127.0.0.1 (default: any free one), e.g. for SSH forwarding")
+    au.set_defaults(fn=cmd_auth)
     d = sub.add_parser("rm", help="remove channels")
     d.add_argument("channels", nargs="+")
     d.set_defaults(fn=cmd_rm)
@@ -353,6 +426,7 @@ def main() -> None:
     c.set_defaults(fn=cmd_check)
     u = sub.add_parser("upload", help="process the upload queue only (no watching)")
     u.add_argument("--retry", action="store_true", help="retry failed jobs immediately too")
+    u.add_argument("-t", "--target", choices=TARGETS, help="only upload to this target")
     u.set_defaults(fn=cmd_upload)
     w = sub.add_parser("web", help="serve the status page (read-only; can run separately from run)")
     w.add_argument("listen", nargs="?", default="8787", metavar="[HOST:]PORT",

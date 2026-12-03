@@ -2,11 +2,11 @@
 
 English | [繁體中文](README_zh.md)
 
-Watch Twitch channels, record them when they go live, and upload the recordings to the Internet Archive automatically. Pure CLI, written in Python (`src/twrec/`).
+Watch Twitch channels, record them when they go live, and upload the recordings to the Internet Archive and/or YouTube automatically. Pure CLI, written in Python (`src/twrec/`).
 
 - Live detection: batched Twitch GQL queries (approach taken from [biliup](https://github.com/biliup/biliup)), up to 30 channels per request
 - Recording: streamlink (with built-in Twitch ad filtering), optional segmenting
-- Upload: talks to the IA S3 API directly; failures retry with exponential backoff and resume after a restart
+- Upload: talks to the IA S3 API and the YouTube Data API directly; each [upload target](#upload-targets-and-youtube) is tracked separately, failures retry with exponential backoff and resume after a restart
 - Dependencies: `streamlink`; `ffmpeg` with `ffprobe` unless `remux_mp4 = false` (lossless remux to mp4 after recording, also for channels with uploads off; the `.ts` is only deleted once the mp4 is known to be complete, otherwise it [needs attention](#when-a-remux-fails))
 
 ## Usage
@@ -25,8 +25,9 @@ In another terminal:
 uv run twrec status           # channels / recording / upload progress / failed queue
 uv run twrec ls | add | rm    # manage channels; a running `run` picks changes up on its next check
 uv run twrec check [channel…] # one-off live check
-uv run twrec upload [--retry] # only process the upload queue (pairs with run --no-upload)
-uv run twrec set-upload on|off <channel>…  # per-channel upload switch, see below
+uv run twrec upload [--retry] [-t TARGET]  # only process the upload queue (pairs with run --no-upload)
+uv run twrec set-upload on|off [-t TARGET] <channel>…  # per-channel upload switch, see below
+uv run twrec auth [youtube]   # show which upload targets are ready / authorize YouTube
 uv run twrec files [channel…] # list every recording on disk with its state, see below
 uv run twrec delete <channel> <date|file>…  # delete local recordings, see below
 uv run twrec resolve <file> …  # deal with a failed mp4 remux, see below
@@ -57,6 +58,7 @@ other no-upload   # recorded, not uploaded
 - A running `run` applies the change immediately. A file already uploading finishes; later files are kept on disk
 - `twrec upload` skips these channels too. `twrec status` and the status page show their files as "Not uploading"
 - The status page only shows the switch state; changes are made through the CLI or `channels.txt`
+- To turn off only one target (e.g. YouTube) for a channel, see [Upload targets and YouTube](#upload-targets-and-youtube)
 
 ## Uploading skipped recordings later
 
@@ -103,11 +105,12 @@ somechannel
 | `recording` | being recorded |
 | `remuxing` / `uploading` | being remuxed to mp4 / being uploaded |
 | `queued` | waiting to upload |
-| `failed` | upload failed, will retry automatically |
+| `failed` | the upload failed for every target it still has to go to, will retry automatically |
 | `attention` | the mp4 remux failed; kept locally until you [deal with it](#when-a-remux-fails) |
 | `held` | uploading is off for this channel; kept locally |
 | `uploaded, verifying` | uploaded, waiting for IA to list it so the MD5 can be checked |
 | `uploaded, auto-delete in N h` | uploaded and verified; the local copy is deleted in N hours |
+| `uploaded, problem` | a target has it, but will not keep it (e.g. YouTube rejected the video); kept locally |
 | `local only` | not in any queue (e.g. already uploaded with `delete_after_upload = false`) |
 | `missing` | a `*.job.json` exists but its media file is gone |
 
@@ -152,6 +155,63 @@ uv run twrec resolve somechannel-2026-11-28 --upload-ts        # upload the .ts 
 - **With `--use`, you must make sure that the mp4 is complete.** It is only checked to be an mp4 with video and audio, not compared with the `.ts`, since you may have re-encoded it. The `.ts` is never deleted automatically; delete it yourself once the mp4 is fine. `twrec delete` with a name **without extension**, or with a date, also deletes the mp4, so include `.ts`
 - Files whose remux failed in an older version and that are not uploaded yet need attention too
 - With `remux_mp4 = false`, the `.ts` is uploaded as before. Files that already need attention still have to be resolved
+
+## Upload targets and YouTube
+
+A recording can go to several upload targets: the Internet Archive (`[ia]`, on by default) and YouTube (`[youtube]`, off by default). Each target is tracked separately in the recording's `*.job.json`: one failing or waiting does not hold up the others, and a failed target is retried on its own. The local file is only deleted once **every** target it went to has confirmed it (IA: MD5; YouTube: finished processing) and `keep_hours` has passed since the last upload.
+
+Which targets a channel goes to: every target enabled in `config.toml`, minus the ones turned off for that channel:
+
+```sh
+uv run twrec set-upload off -t youtube somechannel   # this channel only goes to IA
+uv run twrec set-upload on -t youtube somechannel
+uv run twrec add --no-upload -t ia somechannel       # add a channel that only goes to YouTube
+uv run twrec upload -t youtube                       # only process the YouTube uploads now
+uv run twrec auth                                    # which targets are ready, and why not
+```
+
+In `channels.txt` that is `somechannel no-youtube` or `somechannel no-ia` (`no-upload` still turns off all of them).
+
+- A target that is enabled but not set up yet (no keys, not authorized) is waited for: files are kept for it, and uploaded once it is ready. `twrec status`, `twrec auth` and the status page say what is missing
+- Turning a target off for a channel lets its files finish without that target (they are no longer kept for it). Turning a target on applies to files still in the queue, not to ones that were already uploaded everywhere else
+- `twrec status`, `twrec files` and the status page show each target's state per file, e.g. `IA ✓ · YouTube failed`, with links to the IA item and the video
+
+### Setting up YouTube
+
+1. In the [Google Cloud console](https://console.cloud.google.com/), create a project, enable the **YouTube Data API v3**, configure the OAuth consent screen, and create an OAuth client of type **Desktop app**
+2. **Publish the consent screen to "In production"** (you do not need Google's verification for your own use; you will see an "unverified app" warning when authorizing). While it is in "Testing", the authorization expires after 7 days
+3. Fill in `[youtube]` in `config.toml`: `enabled = true`, `client_id`, `client_secret` (or the `YT_CLIENT_ID` / `YT_CLIENT_SECRET` environment variables)
+4. Run `uv run twrec auth youtube` and open the URL it prints with the Google account of the YouTube channel. On a machine without a browser, open it anywhere: the last page (`http://127.0.0.1:…`) will not load there, so copy its URL from the address bar and paste it into the terminal. Or forward the port: `--port 8090` with `ssh -L 8090:127.0.0.1:8090`
+5. The token is saved to `youtube_token.json` (only readable by you; keep it private). A running `twrec run` picks it up by itself
+
+```toml
+[youtube]
+enabled = true
+client_id = "….apps.googleusercontent.com"
+client_secret = "…"
+title = "{name} {date}{part_suffix} | {title}"   # cut to 100 characters
+description = "Twitch stream by {name} on {date}\n{title}"
+tags = ["{login}", "Twitch", "VOD"]
+category_id = "20"           # 20 = Gaming
+privacy = "private"          # private / unlisted / public
+made_for_kids = false
+notify_subscribers = false
+```
+
+Templates have the same variables as the IA ones, plus `{part}` (the part number) and `{part_suffix}` (` p2` etc., empty for a file without a part number). Each file becomes one video: with `segment`, one video per segment.
+
+How uploading works:
+
+- Resumable uploads in 64 MiB chunks. After a dropped connection it carries on from where YouTube has it; the session is kept in the job, so this works after a restart too, and a finished upload is never made into a second video
+- After uploading, twrec checks every 30 minutes whether YouTube has processed the video. If YouTube rejects it (e.g. as a duplicate) or processing fails, the local file is kept and marked `uploaded, problem`; nothing is uploaded again by itself. Look at it, then delete the file with `twrec delete`
+- When the daily API quota is used up (`quotaExceeded`), the upload is tried again after the quota resets at midnight Pacific time; `uploadLimitExceeded` (the channel's own upload limit) waits 6 hours
+
+Limits to know about:
+
+- **API projects that have not passed Google's audit can only upload private videos**: YouTube locks them to private, whatever `privacy` says. To publish, change the video by hand in YouTube Studio, or apply for the [audit](https://support.google.com/youtube/contact/yt_api_form)
+- **Quota**: every project gets a daily quota, and each upload uses part of it (how much has changed over time; see Google's quota calculator). It is shared by every program using the same project
+- An account that is not [phone-verified](https://www.youtube.com/verify) cannot upload videos longer than 15 minutes. Videos can be up to 12 hours (or 256 GB): with longer streams, use `segment`
+- Before uploading other people's streams, check copyright; Content ID claims and strikes go to your channel
 
 ## Status page
 
@@ -201,13 +261,13 @@ ia upload <streamer>-<YYYY-MM-DD> <file.mp4> \
   This matches `ia upload item p1 p2 p3`, which only derives on the last file. Items awaiting derive are kept in `derive.json` and shown by `twrec status`
 - **MD5 verification**: each file's MD5 is computed before upload and sent as `Content-MD5`, so IA S3 rejects a corrupted upload (same as `ia upload --verify`).
   After upload, the MD5 IA lists for the file (metadata API) is compared with the local one: first check 10 minutes after upload, then every 30 minutes until IA lists it. On a mismatch the file is queued for upload again
-- **Local retention**: with `delete_after_upload = true`, a local file is deleted only after its MD5 has been verified and `keep_hours` (default 72) have passed since upload. Files awaiting verification/deletion are kept in `verify.json` and shown by `twrec status`
+- **Local retention**: with `delete_after_upload = true` (top level of `config.toml`; older configs have it in `[ia]`, which still works), a local file is deleted only after every target has verified it and `keep_hours` (default 72) have passed since the last upload. Files awaiting verification/deletion are kept in `verify.json` and shown by `twrec status`
 
 ## Other files
 
 - `channels.txt`: channel list, one per line (login or URL); a trailing `no-upload` turns off uploading for that channel; `#` starts a comment
 - `recordings/<channel>/`: files being recorded are named `rec_*.ts` and renamed when finished; the adjacent `*.job.json` tracks upload state
-- `uploaded.jsonl`: upload log; `history.jsonl`: recording history; `twrec.log`: run log; `recordings/<channel>/streamlink.log`: streamlink output
+- `uploaded.jsonl`: upload log, one entry per file and target; `youtube_token.json`: YouTube authorization (private); `history.jsonl`: recording history; `twrec.log`: run log; `recordings/<channel>/streamlink.log`: streamlink output
 
 ## Notes
 

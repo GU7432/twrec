@@ -15,8 +15,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from pathlib import Path
 
-from .config import Config, read_channel_opts
-from .jobs import _derive_queue, is_held, list_jobs, local_files, watcher_pid
+from .config import TARGET_LABELS, TARGETS, Config, read_channel_opts
+from .jobs import _derive_queue, _verify_queue, job_view, list_jobs, local_files, verify_view, watcher_pid
+from .upload import target_link, target_problem
 from .util import fsize, parse_time, read_jsonl
 
 log = logging.getLogger("twrec")
@@ -41,6 +42,25 @@ def net_bytes() -> list[int] | None:
     return [rx, tx]
 
 
+def target_views(per: list[dict], now: float) -> list[dict]:
+    """The state of each upload target of a file, for the page."""
+    out = []
+    for t in per:
+        v = {"target": t["target"], "label": TARGET_LABELS.get(t["target"], t["target"]),
+             "status": t.get("status", "pending")}
+        if v["status"] == "done":
+            v["verified"] = bool(t.get("verified"))
+            v["link"] = target_link(t["target"], t)
+            if t.get("problem"):
+                v["problem"] = t["problem"]
+        if t.get("error"):
+            v["error"] = str(t["error"])[:400]
+        if v["status"] == "failed":
+            v.update(attempts=t.get("attempts", 0), next_try_in=max(0, t.get("next_try", 0) - now))
+        out.append(v)
+    return out
+
+
 def web_snapshot(cfg: Config) -> dict:
     now = time.time()
     pid = watcher_pid(cfg)
@@ -55,9 +75,11 @@ def web_snapshot(cfg: Config) -> dict:
     for login, c in (state.get("channels") or {l: {} for l in opts}).items():
         files = c.get("files") or ([c["recording"]] if c.get("recording") else [])
         live_since = parse_time(c["live_since"]).timestamp() if c.get("live_since") else None
+        targets = cfg.channel_targets(login, opts)
         chans.append({
             "login": login, "name": c.get("name") or login, "live": bool(c.get("live")),
-            "upload": opts.get(login, True),
+            "upload": bool(targets), "targets": targets,
+            "off": [t for t in cfg.targets if t not in targets],
             "title": c.get("title", ""), "game": c.get("game", ""),
             "recording": bool(files), "segments": len(files),
             "bytes": sum(fsize(f) for f in files),
@@ -67,39 +89,59 @@ def web_snapshot(cfg: Config) -> dict:
             "live_elapsed": now - live_since if live_since else None,
         })
     jobs = list_jobs(cfg)
-    job_status = {Path(j.get("file", "")).stem: j for _, j in jobs}
-    uploaded = {(u.get("identifier"), Path(u.get("file", "")).stem): u
-                for u in read_jsonl(cfg.base / "uploaded.jsonl")}
+    views = {}
+    for p, j in jobs:
+        status, per = job_view(j, cfg.channel_targets(j.get("login"), opts))
+        views[str(p)] = status, target_views(per, now)
+    job_status = {Path(j.get("file", "")).stem: (j, views[str(p)]) for p, j in jobs}
+    verify = {Path(k).stem: verify_view(cfg, e) for k, e in _verify_queue(cfg).items()} \
+        if cfg.verify_file.exists() else {}
+    uploaded: dict[tuple, dict] = {}  # (identifier, file stem) -> {target: record}
+    for u in read_jsonl(cfg.base / "uploaded.jsonl"):
+        uploaded.setdefault((u.get("identifier"), Path(u.get("file", "")).stem), {})[u.get("target", "ia")] = u
     history = []
     for h in reversed(read_jsonl(cfg.history_file, 200)):
         stem = Path(h.get("file", "")).stem
-        j = job_status.get(stem)
-        if (h.get("identifier"), stem) in uploaded:
+        jv = job_status.get(stem)
+        done = uploaded.get((h.get("identifier"), stem), {})
+        if jv:
+            j, (status, per) = jv
+            h["upload"] = "ready" if status == "queued" else status
+            h["error"] = str(j.get("error", ""))[:400] if status == "attention" else \
+                "; ".join(f"{t['label']}: {t['error']}" for t in per if t.get("error"))[:400]
+        elif done:
             h["upload"] = "uploaded"
-        elif j:
-            h["upload"] = "held" if is_held(j, opts.get(j.get("login"), True)) else j.get("status")
-            h["error"] = str(j.get("error", ""))[:400] if j.get("status") in ("failed", "attention") else ""
+            per = target_views([{"target": t, "status": "done", **u} for t, u in done.items()], now)
+            if stem in verify:  # still waiting for a target to verify it
+                per = target_views(verify[stem][1], now)
         else:
-            h["upload"] = ""
+            h["upload"], per = "", []
+        h["targets"] = per
         history.append(h)
     up = state.get("upload")
     if up and not pid:
         up = None
+    if up:
+        up.setdefault("target", "ia")
+        up["label"] = TARGET_LABELS.get(up["target"], up["target"])
     try:
         du = shutil.disk_usage(cfg.output_dir if cfg.output_dir.exists() else cfg.base)
         disk = {"free": du.free, "total": du.total}
     except OSError:
         disk = None
+    on = state.get("targets", ["ia"] if state.get("upload_enabled") else [])  # older state.json: IA only
     return {
         "now": now, "running": bool(pid), "pid": pid,
         "last_check_ago": now - state["last_check"] if state.get("last_check") else None,
-        "upload_enabled": state.get("upload_enabled"), "channels": chans,
-        "upload": up, "net": net_bytes(), "disk": disk,
-        "queue": [{"file": j.get("file"), "status": j.get("status"),
-                   "identifier": j.get("identifier"), "attempts": j.get("attempts", 0),
-                   "error": str(j.get("error", ""))[:400],
-                  "held": is_held(j, opts.get(j.get("login"), True)),
-                   "next_try_in": max(0, j.get("next_try", 0) - now),
+        "upload_enabled": state.get("upload_enabled"),
+        "targets": [{"target": t, "label": TARGET_LABELS[t], "enabled": t in cfg.targets,
+                     "on": bool(pid) and t in on, "problem": target_problem(cfg, t) if t in cfg.targets else None}
+                    for t in TARGETS if t in cfg.targets],
+        "channels": chans, "upload": up, "net": net_bytes(), "disk": disk,
+        "queue": [{"file": j.get("file"), "status": j.get("status"), "view": views[str(p)][0],
+                   "identifier": j.get("identifier"),
+                   "error": str(j.get("error", ""))[:400] if j.get("status") == "attention" else "",
+                   "held": views[str(p)][0] == "held", "targets": views[str(p)][1],
                    "size": fsize(p.parent / j.get("file", ""))}
                   for p, j in jobs if j.get("status") != "recording"],
         "derive": list(_derive_queue(cfg).keys()) if cfg.derive_file.exists() else [],
@@ -113,13 +155,9 @@ def web_files(cfg: Config) -> dict:
     files = []
     for e in local_files(cfg):
         f = {"login": e["login"], "date": e["date"], "file": e["path"].name, "size": e["size"],
-             "status": e["status"], "identifier": e["identifier"]}
-        job = e["job"]
-        if e["status"] in ("failed", "attention"):
-            f["error"] = str(job.get("error", ""))[:400]
-        if e["status"] == "failed":
-            f.update(attempts=job.get("attempts", 0),
-                     next_try_in=max(0, job.get("next_try", 0) - now))
+             "status": e["status"], "identifier": e["identifier"], "targets": target_views(e["targets"], now)}
+        if e["status"] == "attention":
+            f["error"] = str(e["job"].get("error", ""))[:400]
         files.append(f)
     return {"files": files}
 

@@ -1,7 +1,7 @@
 [project]
 name = "twrec"
 version = "0.1.0"
-description = "Twitch live recorder with automatic Internet Archive upload"
+description = "Twitch live recorder with automatic Internet Archive and YouTube upload"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

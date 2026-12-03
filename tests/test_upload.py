@@ -11,6 +11,7 @@ import requests
 import twrec.cli
 import twrec.ia
 import twrec.jobs
+import twrec.upload
 import twrec.util
 from conftest import MEDIA, load
 
@@ -19,6 +20,10 @@ MD5 = hashlib.md5(MEDIA).hexdigest()
 
 def no_progress(sent, total):
     pass
+
+
+def ia_state(path):
+    return load(path)["targets"]["ia"]
 
 
 @pytest.fixture
@@ -58,17 +63,19 @@ def test_failed_uploads_back_off(make_cfg, make_job, clock, uploads):
     path = make_job(cfg)
     uploads.error = "boom"
     for attempt, delay in enumerate([300, 600, 1200, 2400, 4800, 9600, 19200, 21600, 21600], 1):
-        assert twrec.ia.process_job(cfg, path, no_progress)
+        assert twrec.upload.process_job(cfg, path, no_progress)
         job = load(path)
-        assert (job["status"], job["attempts"], job["error"]) == ("failed", attempt, "boom")
-        assert job["next_try"] == clock.now + delay
+        state = job["targets"]["ia"]
+        assert job["status"] == "ready"
+        assert (state["status"], state["attempts"], state["error"]) == ("failed", attempt, "boom")
+        assert state["next_try"] == clock.now + delay
         clock.now += delay - 1
-        assert not twrec.ia.process_job(cfg, path, no_progress)  # not due yet
+        assert not twrec.upload.process_job(cfg, path, no_progress)  # not due yet
         clock.now += 1
     assert len(uploads.names) == 9
 
     uploads.error = None
-    assert twrec.ia.process_job(cfg, path, no_progress)
+    assert twrec.upload.process_job(cfg, path, no_progress)
     assert not path.exists()
 
 
@@ -76,10 +83,10 @@ def test_retry_ignores_the_backoff(make_cfg, make_job, clock, uploads):
     cfg = make_cfg()
     path = make_job(cfg)
     uploads.error = "boom"
-    twrec.ia.process_job(cfg, path, no_progress)
+    twrec.upload.process_job(cfg, path, no_progress)
     uploads.error = None
-    assert not twrec.ia.process_job(cfg, path, no_progress)
-    assert twrec.ia.process_job(cfg, path, no_progress, retry=True)
+    assert not twrec.upload.process_job(cfg, path, no_progress)
+    assert twrec.upload.process_job(cfg, path, no_progress, retry=True)
     assert not path.exists()
 
 
@@ -88,9 +95,8 @@ def test_upload_command_retry_flag(make_cfg, make_job, clock, uploads, monkeypat
     cfg = make_cfg()
     for name in ("rec_1", "rec_2"):
         make_job(cfg, name, status="failed", next_try=clock.now + 999)
-    monkeypatch.setattr(twrec.cli, "maybe_derive", lambda *a, **k: None)
-    monkeypatch.setattr(twrec.cli, "maybe_verify", lambda *a, **k: None)
-    twrec.cli.cmd_upload(SimpleNamespace(config=str(cfg.path), retry=retry))
+    monkeypatch.setattr(twrec.cli, "housekeeping", lambda *a, **k: None)
+    twrec.cli.cmd_upload(SimpleNamespace(config=str(cfg.path), retry=retry, target=None))
     assert len(uploads.names) == uploaded
 
 
@@ -99,13 +105,12 @@ def test_upload_retry_does_not_resurrect_a_job_the_watcher_finished(
     cfg = make_cfg()
     path = make_job(cfg, status="failed", next_try=clock.now + 999)
     stale = twrec.jobs.list_jobs(cfg)
-    assert twrec.ia.process_job(cfg, path, no_progress, retry=True)  # the watcher, after we listed the jobs
+    assert twrec.upload.process_job(cfg, path, no_progress, retry=True)  # the watcher, after we listed the jobs
     assert not path.exists()
 
     monkeypatch.setattr(twrec.cli, "list_jobs", lambda cfg: stale)
-    monkeypatch.setattr(twrec.cli, "maybe_derive", lambda *a, **k: None)
-    monkeypatch.setattr(twrec.cli, "maybe_verify", lambda *a, **k: None)
-    twrec.cli.cmd_upload(SimpleNamespace(config=str(cfg.path), retry=True))
+    monkeypatch.setattr(twrec.cli, "housekeeping", lambda *a, **k: None)
+    twrec.cli.cmd_upload(SimpleNamespace(config=str(cfg.path), retry=True, target=None))
     assert not path.exists()
     assert len(uploads.names) == 1
 
@@ -115,11 +120,10 @@ def test_upload_retry_leaves_a_job_locked_by_another_process_alone(
     cfg = make_cfg()
     path = make_job(cfg, status="failed", next_try=clock.now + 999)
     before = path.read_bytes()
-    monkeypatch.setattr(twrec.cli, "maybe_derive", lambda *a, **k: None)
-    monkeypatch.setattr(twrec.cli, "maybe_verify", lambda *a, **k: None)
+    monkeypatch.setattr(twrec.cli, "housekeeping", lambda *a, **k: None)
     lock = twrec.util.try_lock(twrec.jobs.lock_path(path))
     try:
-        twrec.cli.cmd_upload(SimpleNamespace(config=str(cfg.path), retry=True))
+        twrec.cli.cmd_upload(SimpleNamespace(config=str(cfg.path), retry=True, target=None))
     finally:
         twrec.util.unlock(lock)
     assert path.read_bytes() == before
@@ -139,20 +143,20 @@ def test_a_different_file_on_ia_is_never_overwritten(
     path = make_job(cfg)
     uploads.files = {NAME: other}
     uploads.error = "boom"
-    assert twrec.ia.process_job(cfg, path, no_progress)
+    assert twrec.upload.process_job(cfg, path, no_progress)
     uploads.error = None
-    assert twrec.ia.process_job(cfg, path, no_progress, retry=True)
+    assert twrec.upload.process_job(cfg, path, no_progress, retry=True)
     assert uploads.names == [ALT_NAME] * 2  # a retry uses the same name
 
     ((key, entry),) = twrec.jobs._verify_queue(cfg).items()
-    assert (Path(key).name, entry["file"]) == (NAME, ALT_NAME)  # the local file is not renamed
+    assert (Path(key).name, entry["targets"]["ia"]["file"]) == (NAME, ALT_NAME)  # the local file is not renamed
     (record,) = twrec.util.read_jsonl(cfg.base / "uploaded.jsonl")
     assert (record["file"], record["uploaded_as"]) == (NAME, ALT_NAME)
 
     # What gets verified is the uploaded file, not the one that was there before
     checked = []
     monkeypatch.setattr(twrec.ia, "ia_remote_md5", lambda ident, name: checked.append(name) or MD5)
-    twrec.ia.maybe_verify(cfg, check_now=True)
+    twrec.upload.maybe_verify(cfg, check_now=True)
     assert checked == [ALT_NAME]
     assert not Path(key).exists()
 
@@ -161,23 +165,23 @@ def test_nothing_is_uploaded_if_both_names_are_taken(make_cfg, make_job, clock, 
     cfg = make_cfg()
     path = make_job(cfg)
     uploads.files = {NAME: "0" * 32, ALT_NAME: "1" * 32}
-    assert twrec.ia.process_job(cfg, path, no_progress)
+    assert twrec.upload.process_job(cfg, path, no_progress)
     assert uploads.names == []
-    assert load(path)["status"] == "failed" and (path.parent / NAME).exists()
+    assert ia_state(path)["status"] == "failed" and (path.parent / NAME).exists()
 
 
 def test_upload_waits_until_ia_can_be_checked(make_cfg, make_job, clock, uploads):
     cfg = make_cfg()
     path = make_job(cfg)
     uploads.files = None
-    assert twrec.ia.process_job(cfg, path, no_progress)
-    job = load(path)
+    assert twrec.upload.process_job(cfg, path, no_progress)
+    state = ia_state(path)
     assert uploads.names == []
-    assert (job["status"], job["next_try"]) == ("failed", clock.now + 300)
+    assert (state["status"], state["next_try"]) == ("failed", clock.now + 300)
     assert (path.parent / NAME).exists()
 
     uploads.files = {}
-    assert twrec.ia.process_job(cfg, path, no_progress, retry=True)
+    assert twrec.upload.process_job(cfg, path, no_progress, retry=True)
     assert uploads.names == [NAME]
 
 
@@ -186,11 +190,11 @@ def test_file_that_is_already_on_ia_is_not_uploaded_again(make_cfg, make_job, cl
     cfg = make_cfg()
     path = make_job(cfg)
     uploads.files = files
-    assert twrec.ia.process_job(cfg, path, no_progress)
+    assert twrec.upload.process_job(cfg, path, no_progress)
     assert uploads.names == [] and not path.exists()
     ((key, entry),) = twrec.jobs._verify_queue(cfg).items()
-    assert files[entry["file"]] == MD5
-    assert Path(key).exists() and not entry.get("verified")  # still verified and kept as usual
+    assert files[entry["targets"]["ia"]["file"]] == MD5
+    assert Path(key).exists() and not entry["targets"]["ia"].get("verified")  # still verified and kept as usual
 
 
 # ───────────── HTTP retries ─────────────
@@ -254,7 +258,7 @@ def uploaded(make_cfg, make_job, clock, uploads):
     def run(ia="keep_hours = 1"):
         cfg = make_cfg(ia=ia)
         path = make_job(cfg)
-        assert twrec.ia.process_job(cfg, path, no_progress)
+        assert twrec.upload.process_job(cfg, path, no_progress)
         (key, entry), = twrec.jobs._verify_queue(cfg).items()
         assert entry["md5"] == MD5
         return cfg, path, Path(key)
@@ -264,16 +268,16 @@ def uploaded(make_cfg, make_job, clock, uploads):
 
 def test_local_copy_is_deleted_only_once_verified_and_old_enough(uploaded, clock, remote):
     cfg, path, media = uploaded()
-    twrec.ia.maybe_verify(cfg)
+    twrec.upload.maybe_verify(cfg)
     assert remote.calls == 0  # first check is not due yet
 
     clock.now += twrec.ia.VERIFY_FIRST
-    twrec.ia.maybe_verify(cfg)
+    twrec.upload.maybe_verify(cfg)
     assert remote.calls == 1 and media.exists()
-    assert twrec.jobs._verify_queue(cfg)[str(media)]["verified"]
+    assert twrec.jobs._verify_queue(cfg)[str(media)]["targets"]["ia"]["verified"]
 
     clock.now += 3600
-    twrec.ia.maybe_verify(cfg)
+    twrec.upload.maybe_verify(cfg)
     assert remote.calls == 1 and not media.exists()
     assert twrec.jobs._verify_queue(cfg) == {}
 
@@ -283,11 +287,11 @@ def test_unverified_copy_is_never_deleted(uploaded, clock, remote, answer):
     cfg, path, media = uploaded("keep_hours = 0")
     remote.md5 = answer
     clock.now += 30 * 86400
-    twrec.ia.maybe_verify(cfg)
-    twrec.ia.maybe_verify(cfg)
+    twrec.upload.maybe_verify(cfg)
+    twrec.upload.maybe_verify(cfg)
     assert remote.calls == 1  # the next check waits for VERIFY_RETRY
     clock.now += twrec.ia.VERIFY_RETRY
-    twrec.ia.maybe_verify(cfg)
+    twrec.upload.maybe_verify(cfg)
     assert remote.calls == 2
     assert media.exists() and str(media) in twrec.jobs._verify_queue(cfg)
 
@@ -295,25 +299,26 @@ def test_unverified_copy_is_never_deleted(uploaded, clock, remote, answer):
 def test_md5_mismatch_keeps_the_file_and_uploads_it_again(uploaded, clock, remote, uploads):
     cfg, path, media = uploaded("keep_hours = 0")
     remote.md5 = "0" * 32
-    twrec.ia.maybe_verify(cfg, check_now=True)
+    twrec.upload.maybe_verify(cfg, check_now=True)
     assert media.exists()
     assert twrec.jobs._verify_queue(cfg) == {}
     job = load(path)
-    assert (job["status"], job["attempts"], job["file"]) == ("ready", 0, media.name)
+    assert (job["status"], job["file"]) == ("ready", media.name)
+    assert job["targets"]["ia"]["status"] == "pending" and job["targets"]["ia"]["replace"]
 
     uploads.files = {media.name: "0" * 32}
-    assert twrec.ia.process_job(cfg, path, no_progress)
+    assert twrec.upload.process_job(cfg, path, no_progress)
     assert uploads.names == [media.name] * 2  # same name, so it replaces the bad copy on IA
     (entry,) = twrec.jobs._verify_queue(cfg).values()
-    assert "replace" not in entry["job"]  # that was only for this upload
+    assert "replace" not in entry["targets"]["ia"]  # that was only for this upload
 
 
 def test_md5_mismatch_does_not_replace_a_file_that_changed_since(uploaded, clock, remote, uploads):
     cfg, path, media = uploaded("keep_hours = 0")
     remote.md5 = "0" * 32
-    twrec.ia.maybe_verify(cfg, check_now=True)
+    twrec.upload.maybe_verify(cfg, check_now=True)
     uploads.files = {media.name: "1" * 32}
-    assert twrec.ia.process_job(cfg, path, no_progress)
+    assert twrec.upload.process_job(cfg, path, no_progress)
     assert uploads.names == [media.name, ALT_NAME]
 
 
@@ -321,17 +326,17 @@ def test_bad_copy_under_the_alternative_name_is_replaced(make_cfg, make_job, clo
     cfg = make_cfg()
     path = make_job(cfg)
     uploads.files = {NAME: "1" * 32}
-    assert twrec.ia.process_job(cfg, path, no_progress)
+    assert twrec.upload.process_job(cfg, path, no_progress)
     remote.md5 = "0" * 32
-    twrec.ia.maybe_verify(cfg, check_now=True)
+    twrec.upload.maybe_verify(cfg, check_now=True)
     uploads.files[ALT_NAME] = "0" * 32
-    assert twrec.ia.process_job(cfg, path, no_progress)
+    assert twrec.upload.process_job(cfg, path, no_progress)
     assert uploads.names == [ALT_NAME] * 2
 
 
 def test_verified_copy_is_kept_when_deletion_is_off(uploaded, clock, remote):
     cfg, path, media = uploaded("keep_hours = 0\ndelete_after_upload = false")
-    twrec.ia.maybe_verify(cfg, check_now=True)
+    twrec.upload.maybe_verify(cfg, check_now=True)
     assert media.exists()
     assert twrec.jobs._verify_queue(cfg) == {}
 
@@ -342,11 +347,11 @@ def test_another_file_at_the_path_of_an_uploaded_one_is_not_deleted(
         uploaded, clock, remote, new, verified_before):
     cfg, path, media = uploaded()
     if verified_before:
-        twrec.ia.maybe_verify(cfg, check_now=True)
+        twrec.upload.maybe_verify(cfg, check_now=True)
     media.unlink()
     media.write_bytes(new)
     clock.now += 3600
-    twrec.ia.maybe_verify(cfg, check_now=True)
+    twrec.upload.maybe_verify(cfg, check_now=True)
     assert media.read_bytes() == new
     assert twrec.jobs._verify_queue(cfg) == {}
 
@@ -357,7 +362,7 @@ def test_uploaded_copy_with_a_different_mtime_is_still_deleted(uploaded, clock, 
     if not has_md5_of:
         twrec.jobs._verify_queue(cfg, lambda q: q[str(media)]["job"].pop("md5_of"))
     os.utime(media, (1, 1))
-    twrec.ia.maybe_verify(cfg, check_now=True)
+    twrec.upload.maybe_verify(cfg, check_now=True)
     assert not media.exists()
     assert twrec.jobs._verify_queue(cfg) == {}
 
@@ -365,7 +370,7 @@ def test_uploaded_copy_with_a_different_mtime_is_still_deleted(uploaded, clock, 
 def test_uploaded_copy_removed_by_hand_is_dropped_from_the_queue(uploaded, clock, remote):
     cfg, path, media = uploaded("keep_hours = 0")
     media.unlink()
-    twrec.ia.maybe_verify(cfg, check_now=True)
+    twrec.upload.maybe_verify(cfg, check_now=True)
     assert twrec.jobs._verify_queue(cfg) == {}
 
 
@@ -374,7 +379,7 @@ def test_md5_mismatch_does_not_upload_another_file_at_the_same_path(uploaded, cl
     media.unlink()
     media.write_bytes(b"new")
     remote.md5 = "0" * 32
-    twrec.ia.maybe_verify(cfg, check_now=True)
+    twrec.upload.maybe_verify(cfg, check_now=True)
     assert media.read_bytes() == b"new"
     assert not path.exists()
     assert twrec.jobs._verify_queue(cfg) == {}
@@ -389,7 +394,7 @@ def test_new_recording_avoids_the_path_of_a_removed_upload(uploaded, make_job, c
     assert new.name == "foo-2026-01-02_2.ts"
 
     clock.now += 3600
-    twrec.ia.maybe_verify(cfg, check_now=True)
+    twrec.upload.maybe_verify(cfg, check_now=True)
     assert new.read_bytes() == MEDIA  # same content, but it was never uploaded itself
 
 

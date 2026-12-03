@@ -13,7 +13,7 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
-from .config import Config, name_vars, read_channel_opts
+from .config import TARGET_LABELS, TARGETS, Config, name_vars, read_channel_opts
 from .util import fsync_path, try_lock, unlock, write_json
 
 log = logging.getLogger("twrec")
@@ -40,9 +40,54 @@ def _derive_queue(cfg: Config, update=None) -> dict:
     return _locked_json(cfg, cfg.derive_file, update)
 
 
+def normalize_verify(entry: dict) -> dict:
+    """Entries by older versions are for IA only: {identifier, file, md5, uploaded, next_check,
+    verified, job_path, job}. Now each target has its own part:
+    {md5, job_path, job, targets: {target: {uploaded, next_check, verified, ...}}}."""
+    if "targets" not in entry:
+        keep = ("md5", "job_path", "job")
+        entry = {**{k: entry[k] for k in keep if k in entry},
+                 "targets": {"ia": {k: v for k, v in entry.items() if k not in ("job_path", "job")}}}
+    return entry
+
+
 def _verify_queue(cfg: Config, update=None) -> dict:
-    """Uploaded files awaiting MD5 verification and/or local deletion: {local path: entry}."""
-    return _locked_json(cfg, cfg.verify_file, update)
+    """Uploaded files awaiting verification and/or local deletion: {local path: entry}, see normalize_verify.
+    A file stays here until each target it was uploaded to has verified it and it is deleted (or kept,
+    with delete_after_upload off)."""
+    def normalized(q):
+        for k in list(q):
+            q[k] = normalize_verify(q[k])
+        if update:
+            update(q)
+
+    q = _locked_json(cfg, cfg.verify_file, normalized if update else None)
+    return q if update else {k: normalize_verify(v) for k, v in q.items()}
+
+
+def describe_targets(per: list[dict]) -> str:
+    """'IA ✓ · YouTube failed' for the per-target states of job_view / verify_view."""
+    words = []
+    for t in per:
+        st = t.get("status")
+        if st == "done":
+            st = "✗ " + t["problem"] if t.get("problem") else "✓" if t.get("verified") else "uploaded"
+        elif st == "pending":
+            st = "queued"
+        words.append(f"{TARGET_LABELS.get(t['target'], t['target'])} {st}")
+    return " · ".join(words)
+
+
+def verify_view(cfg: Config, e: dict) -> tuple[str, list[dict]]:
+    """How an uploaded file looks to the user: its overall status and the state of each target."""
+    per = [{"target": t, "status": "done", **v} for t, v in e["targets"].items()]
+    if any(v.get("problem") for v in per):
+        return "uploaded, problem", per
+    if per and all(v.get("verified") for v in per) and cfg.delete_after_upload:
+        last = max(v["uploaded"] for v in per)
+        hrs = max(0, (last + cfg.keep_hours * 3600 - time.time()) / 3600)
+        return f"uploaded, auto-delete in {hrs:.1f} h", per
+    return "uploaded, verifying", per
 
 
 def watcher_pid(cfg: Config) -> int | None:
@@ -83,10 +128,77 @@ def list_jobs(cfg: Config) -> list[tuple[Path, dict]]:
     return out
 
 
-def is_held(job: dict, upload_on: bool) -> bool:
-    """Whether a job is kept locally because uploads are off for its channel. One that is being
-    remuxed or uploaded right now is not: turning uploads off does not stop that."""
-    return not upload_on and job.get("status") in ("ready", "failed")
+def is_held(job: dict, active) -> bool:
+    """Whether a job is kept locally because uploads are off for its channel (active: the channel's
+    upload targets, or a bool for whether it has any). One that is being remuxed or uploaded right now
+    is not: turning uploads off does not stop that."""
+    return not active and job.get("status") in ("ready", "failed")
+
+
+# Each job has the state of each upload target in job["targets"][target]:
+#   {"status": "pending" | "uploading" | "failed" | "done", "attempts", "error", "next_try", ...}
+# plus whatever the target keeps (IA: "replace"; YouTube: the resumable upload session, "video_id").
+# A target without an entry is pending. Older versions only had IA, and kept its state at the top
+# level: status "failed", attempts, error, next_try, replace.
+OLD_IA_KEYS = ("attempts", "error", "next_try", "replace")
+
+
+def job_targets(job: dict) -> dict:
+    """job["targets"], creating it from what older versions wrote. Changes job in place."""
+    if "targets" not in job:
+        ia = {k: job.pop(k) for k in OLD_IA_KEYS if k in job}
+        if job.get("status") == "failed":
+            job["status"] = "ready"
+            ia["status"] = "failed"
+        elif job.get("status") != "attention":
+            ia.pop("error", None)  # e.g. "MD5 mismatch on IA, re-uploading": shown as pending now
+        if ia.get("attempts") == 0 and len(ia) == 1:
+            ia = {}
+        job["targets"] = {"ia": ia} if ia else {}
+        if job.get("status") == "attention" and "error" in ia:  # the remux failure stays the job's own
+            job["error"] = ia.pop("error")
+    return job["targets"]
+
+
+def target_state(job: dict, target: str) -> dict:
+    return job_targets(job).get(target) or {"status": "pending"}
+
+
+def pending_targets(job: dict, active) -> list[str]:
+    """The targets in active that this job still has to be uploaded to."""
+    return [t for t in active if target_state(job, t).get("status") != "done"]
+
+
+def reset_uploading(job: dict) -> bool:
+    """After the process uploading a job died: mark it, and the target it was uploading to, as not
+    uploading any more (the target keeps what it needs to resume). Returns whether anything changed."""
+    if job.get("status") != "uploading":
+        return False
+    job["status"] = "ready"
+    for state in job_targets(job).values():
+        if state.get("status") == "uploading":
+            state["status"] = "pending"
+    return True
+
+
+def job_view(job: dict, active) -> tuple[str, list[dict]]:
+    """How a job looks to the user: its overall status, and the state of each upload target that
+    is active for its channel or that it was already uploaded to. Overall status is one of recording,
+    remuxing, uploading, attention, held (uploads off), failed (every pending target failed), queued."""
+    job = json.loads(json.dumps(job))  # job_targets changes it
+    status = job.get("status", "?")
+    targets = job_targets(job)
+    shown = [t for t in TARGETS if t in active or targets.get(t, {}).get("status") == "done"]
+    per = [{"target": t, **target_state(job, t)} for t in shown]
+    if status in ("ready", "failed"):
+        pending = [p for p in per if p["target"] in active and p.get("status") != "done"]
+        if not active:
+            status = "held"
+        elif pending and all(p.get("status") == "failed" for p in pending):
+            status = "failed"
+        else:
+            status = "queued"
+    return status, per
 
 
 def job_identifier(cfg: Config, job: dict) -> str:
@@ -153,8 +265,9 @@ def plan_finalize(cfg: Config, job: dict, suffix: str) -> dict:
     finally:
         unlock(plock)
     # A lone file without segmenting gets no suffix; with segmenting, or from the 2nd file in an item on, append -pN
-    stem = base if (part == 1 and not cfg.segment) else f"{base}-p{part}"
-    return {"file": stem + suffix, "identifier": ident, "part": part, "metadata": meta}
+    parted = not (part == 1 and not cfg.segment)
+    stem = f"{base}-p{part}" if parted else base
+    return {"file": stem + suffix, "identifier": ident, "part": part, "parted": parted, "metadata": meta}
 
 
 def finalize_job(cfg: Config, job_path: Path, job: dict) -> None:
@@ -462,7 +575,7 @@ def reset_interrupted(path: Path) -> None:
         if not path.exists():
             return  # finished or deleted after it was listed
         job = json.loads(path.read_text("utf-8"))
-        if job.get("status") in ("remuxing", "uploading"):
+        if job.get("status") == "remuxing" or reset_uploading(job):
             job["status"] = "ready"
             write_json(path, job)
     finally:
@@ -506,8 +619,8 @@ def resolve_job(cfg: Config, path: Path, mp4: Path | None = None, upload_ts: boo
             job["upload_ts"] = True
         elif not cfg.remux_mp4:
             raise ValueError("remux_mp4 is off in the config, so it would not be remuxed")
-        job.update(status="ready", attempts=0)
-        for key in ("error", "next_try"):
+        job["status"] = "ready"
+        for key in ("error", "next_try", "attempts"):  # the latter two: from older versions
             job.pop(key, None)
         if mp4 or upload_ts:
             write_json(path, job)
@@ -560,7 +673,8 @@ DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 def local_files(cfg: Config) -> list[dict]:
     """Every recording on disk (plus jobs whose file is missing), with its state, sorted by
-    channel, date and name. Each entry: login, path, job_path, job, date, identifier, size, status."""
+    channel, date and name. Each entry: login, path, job_path, job, date, identifier, size, status,
+    targets (the state of each upload target, see job_view and verify_view)."""
     opts = read_channel_opts(cfg.channels_file)
     verify = {Path(k).resolve(): e for k, e in _verify_queue(cfg).items()} if cfg.verify_file.exists() else {}
     jobs = {job_media(p, j).resolve(): (p, j) for p, j in list_jobs(cfg)}
@@ -578,28 +692,24 @@ def local_files(cfg: Config) -> list[dict]:
             if not job:
                 continue
         login = info.get("login") or f.parent.name
+        targets = []
         if job:
-            status = job.get("status", "?")
+            status, targets = job_view(job, cfg.channel_targets(login, opts))
             if not st:
                 status = "missing"
-            elif is_held(job, opts.get(login, True)):
-                status = "held"  # uploads off for this channel
-            elif status == "ready":
-                status = "queued"
+            for t in targets:  # uploaded to some targets already: their verification is in verify.json
+                if v and t["target"] in v["targets"]:
+                    t.update(v["targets"][t["target"]])
         elif v:
-            if v.get("verified") and cfg.ia_delete:
-                hrs = max(0, (v["uploaded"] + cfg.ia_keep_hours * 3600 - time.time()) / 3600)
-                status = f"uploaded, auto-delete in {hrs:.1f} h"
-            else:
-                status = "uploaded, verifying"
+            status, targets = verify_view(cfg, v)
         else:
             status = "local only"  # not tracked: uploaded and verified with delete_after_upload off, or copied in
         m = DATE_RE.search(f.name)
         date = info.get("date") or (m.group(0) if m else
                                     datetime.fromtimestamp(st.st_mtime, cfg.tz).strftime("%Y-%m-%d") if st else "?")
         out.append({"login": login, "path": f, "job_path": job_path, "job": job, "date": date,
-                    "identifier": info.get("identifier") or (v or {}).get("identifier") or "",
-                    "size": st.st_size if st else 0, "status": status})
+                    "identifier": info.get("identifier") or "",
+                    "size": st.st_size if st else 0, "status": status, "targets": targets})
     out.sort(key=lambda e: (e["login"], e["date"], e["path"].name))
     return out
 

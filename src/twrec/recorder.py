@@ -17,9 +17,9 @@ from pathlib import Path
 
 import requests
 
-from .config import Config, read_channel_opts
-from .ia import ia_ready, maybe_derive, maybe_verify, process_job
+from .config import TARGET_LABELS, Config, read_channel_opts
 from .jobs import finalize_job, job_identifier, list_jobs, lock_path, remux_only, reset_interrupted
+from .upload import housekeeping, process_job, ready_targets
 from .util import hms, human, parse_time, try_lock, unlock, write_json
 from .web import parse_listen, serve_web
 
@@ -341,7 +341,8 @@ class Watcher:
     def __init__(self, cfg: Config, upload: bool):
         self.cfg = cfg
         self.twitch = Twitch(cfg.auth_token)
-        self.upload = upload and ia_ready(cfg)
+        self.upload = upload and bool(cfg.targets)
+        self.target_warnings: dict = {}  # ready_targets logs each target's problem once
         self.stop_ev = threading.Event()
         self.wake_ev = threading.Event()
         self.recs: dict[str, Session] = {}
@@ -393,8 +394,8 @@ class Watcher:
 
     def worker(self) -> None:
         """Remuxes finished recordings and, where uploads are on, uploads them."""
-        def on_start(job, size):  # not any earlier: finalizing and remuxing change the file name
-            self.upload_state = {"file": job["file"], "sent": 0, "total": size,
+        def on_start(job, size, target):  # not any earlier: finalizing and remuxing change the file name
+            self.upload_state = {"file": job["file"], "sent": 0, "total": size, "target": target,
                                  "identifier": job["identifier"]}
 
         def progress(sent, total):
@@ -406,6 +407,8 @@ class Watcher:
             try:
                 upload_opts = read_channel_opts(self.cfg.channels_file)
                 jobs = list_jobs(self.cfg)
+                if self.upload:
+                    ready_targets(self.cfg, self.target_warnings)  # logs which targets cannot upload yet
             except Exception:  # e.g. channels.txt is unreadable: do not guess which channels may be uploaded
                 log.exception("Error while listing jobs; will retry")
                 jobs = []
@@ -414,7 +417,7 @@ class Watcher:
                     break
                 if job.get("status") == "recording" and job.get("login") in self.recs:
                     continue
-                if not (self.upload and upload_opts.get(job.get("login"), True)):
+                if not (self.upload and self.cfg.channel_targets(job.get("login"), upload_opts)):
                     # uploads off (for this channel or this run): only remux and keep the file locally;
                     # it uploads once uploads are re-enabled
                     try:
@@ -426,20 +429,13 @@ class Watcher:
                         log.exception("Error while processing job %s", path.name)
                     continue
                 try:
-                    did |= process_job(self.cfg, path, progress, on_start=on_start)
+                    did |= process_job(self.cfg, path, progress, on_start=on_start, opts=upload_opts)
                 except Exception:
                     log.exception("Error while processing job %s", path.name)
                 finally:
                     self.upload_state = None
             if self.upload:
-                try:
-                    maybe_derive(self.cfg)
-                except Exception:
-                    log.exception("Error while checking the derive queue")
-                try:
-                    maybe_verify(self.cfg)
-                except Exception:
-                    log.exception("Error while checking the verify queue")
+                housekeeping(self.cfg)
             if not did:
                 self.stop_ev.wait(20)
 
@@ -466,7 +462,8 @@ class Watcher:
             }
         write_json(self.cfg.state_file, {
             "pid": os.getpid(), "updated": time.time(), "last_check": self.last_check,
-            "upload_enabled": self.upload, "channels": chans, "upload": self.upload_state,
+            "upload_enabled": self.upload, "targets": self.cfg.targets if self.upload else [],
+            "channels": chans, "upload": self.upload_state,
         }, sync=False)  # only for `twrec status`, and written every few seconds
 
     def _tick(self) -> None:
@@ -502,8 +499,9 @@ class Watcher:
             signal.signal(sig, lambda *_: (self.stop_ev.set(), self.wake_ev.set()))
         seg = (f"segments every {hms(cfg.segment)}, {cfg.overlap}s overlap" if cfg.segment
                else "no segmenting")
-        log.info("Watching %d channels (checking every %ds, %s), IA upload: %s",
-                 len(cfg.channels()), cfg.check_interval, seg, "on" if self.upload else "off")
+        log.info("Watching %d channels (checking every %ds, %s), uploading to: %s",
+                 len(cfg.channels()), cfg.check_interval, seg,
+                 ", ".join(TARGET_LABELS[t] for t in cfg.targets) if self.upload else "nowhere (uploads off)")
         if cfg.remux_mp4:
             for tool in ("ffmpeg", "ffprobe"):
                 if not shutil.which(tool):

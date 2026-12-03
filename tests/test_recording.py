@@ -14,6 +14,7 @@ import pytest
 import twrec.ia
 import twrec.jobs
 import twrec.recorder
+import twrec.upload
 import twrec.util
 from conftest import MEDIA, load, media_names
 
@@ -194,7 +195,7 @@ def test_recording_is_left_alone_while_its_streamlink_outlives_twrec(make_cfg, t
 
         before = path.read_bytes()
         assert not twrec.jobs.remux_only(cfg, path)
-        assert not twrec.ia.process_job(cfg, path, lambda *a: None, retry=True)
+        assert not twrec.upload.process_job(cfg, path, lambda *a: None, retry=True)
         (entry,) = twrec.jobs.local_files(cfg)
         assert "busy" in twrec.jobs.delete_entry(entry)
         assert media.exists() and path.read_bytes() == before

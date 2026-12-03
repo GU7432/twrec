@@ -88,3 +88,12 @@ def parse_time(s: str) -> datetime:
         return datetime.fromisoformat(s.replace("Z", "+00:00"))
     except ValueError:
         return datetime.now(timezone.utc)
+
+
+class UploadError(RuntimeError):
+    """An upload to a target failed. retry_at: when to try again, if the target knows better than the
+    usual backoff (e.g. YouTube's daily quota resets at midnight Pacific time)."""
+
+    def __init__(self, message: str, retry_at: float | None = None):
+        super().__init__(message)
+        self.retry_at = retry_at
