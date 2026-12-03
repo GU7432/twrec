@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>twrec — web controls mockup</title>
+<!-- Static mockup for docs/web-controls/DESIGN.md: sample data, nothing works.
+     Open with #delete, #resolve, #auth or #login to see a dialog. -->
+<style>
+:root{--bg:#f6f6f4;--card:#fff;--fg:#1d1d1b;--mut:#6b6b66;--line:#e4e3de;--rec:#d63a2f;--ok:#2f8a4f;--warn:#b7791f;--acc:#5b4bd6}
+@media(prefers-color-scheme:dark){:root{--bg:#141413;--card:#1e1e1c;--fg:#ecebe6;--mut:#9a9992;--line:#2e2e2b;--rec:#ff6b5e;--ok:#5cc184;--warn:#e0a84a;--acc:#9d90ff}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,"Noto Sans TC",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:20px 16px 48px}
+header{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+h1{font-size:20px;margin:0}h2{font-size:13px;font-weight:600;color:var(--mut);text-transform:uppercase;letter-spacing:.06em;margin:26px 0 8px}
+.mut{color:var(--mut)}.num{font-variant-numeric:tabular-nums}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:2px 10px;border-radius:99px;border:1px solid var(--line);font-size:12px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--mut)}.dot.on{background:var(--ok)}.dot.rec{background:var(--rec);animation:p 1.6s infinite}
+@keyframes p{50%{opacity:.35}}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}
+.tile{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.tile .k{font-size:12px;color:var(--mut)}.tile .v{font-size:22px;font-weight:600;margin-top:2px}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:10px}
+.card{background:var(--card);border:1px solid var(--line);border-left:3px solid var(--rec);border-radius:10px;padding:12px 14px}
+.card .top{display:flex;justify-content:space-between;gap:8px}.card .name{font-weight:600;font-size:16px}
+.card .title{margin:4px 0 10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.kv{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}.kv .k{font-size:11px;color:var(--mut)}.kv .v{font-weight:600}
+table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:12px;color:var(--mut);font-weight:500}tr:last-child td{border-bottom:0}
+td.r,th.r{text-align:right}.ell{max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bar{height:6px;background:var(--line);border-radius:3px;overflow:hidden;margin-top:8px}.bar i{display:block;height:100%;background:var(--acc)}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.tag{font-size:12px;padding:1px 8px;border-radius:99px;border:1px solid var(--line)}
+.tag.ok{color:var(--ok)}.tag.bad{color:var(--rec)}.tag.wait{color:var(--warn)}
+.empty{padding:14px;color:var(--mut);background:var(--card);border:1px dashed var(--line);border-radius:10px}
+a{color:var(--acc);text-decoration:none}
+.chip{display:inline-flex;align-items:center;gap:6px}
+.filters{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:8px}
+.filters select,.filters input{font:inherit;font-size:13px;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:3px 6px;color-scheme:light dark}
+.scroll{max-height:480px;overflow:auto}
+tr.grp td{background:var(--bg);font-weight:600}tr.grp .mut{font-weight:400}
+header{align-items:center}.grow{flex:1}
+.pill.ctl{border-color:var(--acc);color:var(--acc)}
+h2 .hint{font-size:12px;font-weight:400;text-transform:none;letter-spacing:0;color:var(--mut);margin-left:8px}
+.btn{font:inherit;font-size:13px;border:1px solid var(--acc);background:var(--acc);color:#fff;border-radius:6px;padding:4px 12px;cursor:pointer;white-space:nowrap}
+.btn.ghost{background:transparent;color:var(--fg);border-color:var(--line)}
+.btn.danger{background:var(--rec);border-color:var(--rec)}
+.btn.sm{font-size:12px;padding:2px 9px}
+.in{font:inherit;font-size:13px;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:5px 8px;min-width:260px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.panel table{border:0;border-radius:0;border-top:1px solid var(--line)}
+.bar2{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:10px 12px}
+.bar2 label{display:inline-flex;gap:4px;align-items:center}
+.sm-t{font-size:12px}
+td.c,th.c{text-align:center}
+.sw{display:inline-block;width:34px;height:20px;border-radius:99px;background:var(--line);position:relative;vertical-align:middle;cursor:pointer}
+.sw:after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 2px #0003;transition:.15s}
+.sw.on{background:var(--ok)}.sw.on:after{left:16px}
+.targets{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:10px}
+.tgt{display:flex;justify-content:space-between;align-items:center;gap:10px}.row{display:inline-flex;gap:8px;align-items:center}
+.selbar{display:flex;align-items:center;gap:8px;background:color-mix(in srgb,var(--acc) 10%,var(--card));border:1px solid color-mix(in srgb,var(--acc) 35%,var(--line));border-radius:8px;padding:6px 10px;margin-bottom:8px}
+tr.sel td{background:color-mix(in srgb,var(--acc) 7%,var(--card))}
+.toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:8px 16px;border-radius:8px;font-size:13px;box-shadow:0 4px 16px #0003}
+.ov{position:fixed;inset:0;background:#0007;display:none;align-items:center;justify-content:center;padding:16px}
+.ov.solid{background:var(--bg)}
+.dlg{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 20px;width:560px;max-width:100%;box-shadow:0 10px 40px #0004}
+.dlg h3{margin:0 0 6px;font-size:17px}.dlg p{margin:4px 0 10px}
+.dlg .acts{display:flex;gap:8px;justify-content:flex-end;align-items:center;margin-top:16px}
+.mini{font-size:13px;margin:8px 0}
+.warn{background:color-mix(in srgb,var(--warn) 14%,var(--card));border:1px solid color-mix(in srgb,var(--warn) 45%,var(--line));border-radius:8px;padding:8px 10px;margin-top:10px}
+.err{background:color-mix(in srgb,var(--rec) 9%,var(--card));border-radius:8px;padding:8px 10px;font-size:13px;margin-bottom:10px}
+.ck{display:flex;gap:6px;align-items:center;margin-top:10px}
+.opt{display:flex;gap:10px;align-items:flex-start;border:1px solid var(--line);border-radius:8px;padding:9px 11px;margin-top:8px;cursor:pointer}
+.opt.on{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 6%,var(--card))}.opt select{margin-top:6px;font:inherit;font-size:13px}
+.steps{padding-left:20px;margin:6px 0}.steps li{margin:10px 0}
+code{font-size:12px;background:var(--bg);border:1px solid var(--line);border-radius:4px;padding:0 4px}
+.login{width:400px;text-align:left}.login .in{width:100%;margin-top:6px}
+.spin{display:inline-block;width:10px;height:10px;border:2px solid var(--line);border-top-color:var(--acc);border-radius:50%;animation:r 1s linear infinite;vertical-align:-1px}@keyframes r{to{transform:rotate(360deg)}}
+td.num,td.r{white-space:nowrap}
+@media(max-width:700px){
+ .bar2 .in{flex:1 1 100%;min-width:0}.bar2 .grow{display:none}
+ table{display:block;overflow-x:auto;-webkit-overflow-scrolling:touch}
+ .panel table{display:table}
+ .hide-m{display:none}
+ th,td{padding:6px 7px}
+ .targets{grid-template-columns:1fr}
+}
+</style></head><body><main>
+<div id="app">
+<header><h1>twrec</h1><span class="pill"><span class="dot on"></span>Watching · Uploading to IA, YouTube</span><span class="mut num">Last check 4s ago</span>
+ <span class="grow"></span><span class="pill ctl"><span class="dot" style="background:var(--acc)"></span>Control mode</span><button class="btn ghost sm">Log out</button></header>
+<div class="tiles">
+ <div class="tile"><div class="k">Recording</div><div class="v num">1 / 4</div></div>
+ <div class="tile"><div class="k">Write rate (total)</div><div class="v num">812.4 KiB/s</div></div>
+ <div class="tile"><div class="k">Network ↓ in</div><div class="v num">6.7 Mbps</div></div>
+ <div class="tile"><div class="k">Network ↑ out</div><div class="v num">38.2 Mbps</div></div>
+ <div class="tile"><div class="k">Disk free</div><div class="v num">412.9 GiB</div></div>
+</div>
+
+<h2>Recording</h2>
+<div class="cards"><div class="card">
+ <div class="top"><span class="name"><span class="dot rec" style="display:inline-block;margin-right:6px"></span>Somechannel</span><span class="chip"><span class="mut">Just Chatting</span></span></div>
+ <div class="title">morning stream ☕ chatting then ranked</div>
+ <div class="kv"><div><div class="k">Recorded</div><div class="v num">1:42:07</div></div><div><div class="k">Live for</div><div class="v num">1:43:55</div></div><div><div class="k">Write</div><div class="v num">812.4 KiB/s</div></div>
+ <div><div class="k">Segment</div><div class="v num">4.9 GiB</div></div><div><div class="k">Segment time</div><div class="v num">1:42:07</div></div><div><div class="k">Bitrate</div><div class="v num">6.7 Mbps</div></div></div>
+</div></div>
+
+<h2>Channels <span class="hint">changes go to channels.txt; a running watcher applies them right away</span></h2>
+<div class="panel">
+ <div class="bar2"><input class="in" placeholder="Add a channel: login or twitch.tv URL" value=""><label class="mut"><input type="checkbox"> upload off</label><label class="mut"><input type="checkbox"> IA off</label><label class="mut"><input type="checkbox"> YouTube off</label><button class="btn">Add</button>
+ <span class="grow"></span><span class="mut sm-t">config.toml: upload on · IA on · YouTube on</span></div>
+ <table><tr><th>Channel</th><th class="hide-m">Now</th><th class="c">upload</th><th class="c">IA</th><th class="c">YouTube</th><th class="hide-m">Uploads to</th><th></th></tr>
+ <tr><td><b>somechannel</b></td><td class="hide-m"><span class="tag bad">● REC 1:42:07</span></td><td class="c"><span class="sw on"></span></td><td class="c"><span class="sw on"></span></td><td class="c"><span class="sw on"></span></td><td class="hide-m">IA, YouTube</td><td class="r"><button class="btn ghost sm">Remove</button></td></tr>
+ <tr><td><b>other</b></td><td class="hide-m"><span class="tag wait">● live, waiting</span></td><td class="c"><span class="sw on"></span></td><td class="c"><span class="sw on"></span></td><td class="c"><span class="sw"></span></td><td class="hide-m">IA</td><td class="r"><button class="btn ghost sm">Remove</button></td></tr>
+ <tr><td><b>third_one</b></td><td class="hide-m"><span class="mut">offline</span></td><td class="c"><span class="sw"></span></td><td class="c"><span class="sw on"></span></td><td class="c"><span class="sw"></span></td><td class="mut hide-m">nowhere (kept locally)</td><td class="r"><button class="btn ghost sm">Remove</button></td></tr>
+ <tr><td><b>quietguy</b></td><td class="hide-m"><span class="mut">offline</span></td><td class="c"><span class="sw on"></span></td><td class="c"><span class="sw"></span></td><td class="c"><span class="sw on"></span></td><td class="hide-m">YouTube</td><td class="r"><button class="btn ghost sm">Remove</button></td></tr>
+ </table>
+</div>
+
+<h2>Upload targets</h2>
+<div class="targets">
+ <div class="tile tgt"><div><b>Internet Archive</b><div class="mut">Ready · keys from config.toml</div></div><span class="tag ok">ready</span></div>
+ <div class="tile tgt"><div><b>YouTube</b><div class="mut">Channel “My VOD archive” · authorized 2026-12-03</div></div><span class="row"><span class="tag ok">ready</span><button class="btn ghost sm">Re-authorize…</button></span></div>
+</div>
+
+<h2>Uploads</h2>
+<div class="tile" style="margin-bottom:10px"><div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap"><span>somechannel-2026-12-03-p1.mp4 → YouTube</span><span class="num">63.2% · 3.1 GiB / 4.9 GiB · 38.0 Mbps · 0:13:21 left</span></div><div class="bar"><i style="width:63%"></i></div></div>
+<div class="bar2" style="margin-bottom:8px"><span class="mut">2 waiting · 1 failed</span><span class="grow"></span><button class="btn ghost sm">Retry all failed now</button></div>
+<table><tr><th>File</th><th class="hide-m">Item</th><th class="r">Size</th><th>Status</th><th>Targets</th><th></th></tr>
+<tr><td class="ell">other-2026-12-02.mp4</td><td class="hide-m">other-2026-12-02</td><td class="r num">7.8 GiB</td><td><span class="tag bad">Failed</span></td><td><span class="chips"><span class="tag bad">IA failed · attempt 3 · retry in 38 min</span></span><div class="mut ell">IA: HTTP 503: Slow Down</div></td><td class="r"><button class="btn sm">Retry now</button></td></tr>
+<tr><td class="ell">somechannel-2026-12-02-p3.mp4</td><td class="hide-m">somechannel-2026-12-02</td><td class="r num">2.4 GiB</td><td><span class="tag wait">Queued</span></td><td><span class="chips"><span class="tag ok">IA uploaded, verifying</span><span class="tag wait">YouTube queued</span></span></td><td></td></tr>
+<tr><td class="ell">quietguy-2026-12-01.mp4</td><td class="hide-m">quietguy-2026-12-01</td><td class="r num">1.1 GiB</td><td><span class="tag wait">Queued</span></td><td><span class="chips"><span class="tag wait">YouTube queued</span></span></td><td></td></tr>
+</table>
+
+<h2>Files on disk</h2>
+<div class="filters"><select><option>All channels</option></select><label class="mut">From <input type="date" value="2026-11-25"></label><label class="mut">To <input type="date"></label><span class="mut num">7 files · 31.6 GiB</span></div>
+<div class="selbar"><b>2 selected</b><span class="mut num">· 9.9 GiB</span><span class="grow"></span><button class="btn ghost sm">Clear</button><button class="btn danger sm">Delete 2 files…</button></div>
+<table><tr><th style="width:28px"><input type="checkbox"></th><th>Date</th><th>File</th><th class="r">Size</th><th>Status</th><th class="hide-m">Item</th><th></th></tr>
+<tr class="grp"><td colspan="7">other <span class="mut num">2 files · 13.1 GiB</span></td></tr>
+<tr class="sel"><td><input type="checkbox" checked></td><td class="num">2026-11-27</td><td class="ell">other-2026-11-27.mp4</td><td class="r num">5.3 GiB</td><td><span class="tag ok">uploaded, auto-delete in 12.4 h</span> <span class="chips" style="display:inline-flex"><a class="tag ok">IA ✓</a></span></td><td class="hide-m"><a>other-2026-11-27</a></td><td></td></tr>
+<tr><td><input type="checkbox"></td><td class="num">2026-12-02</td><td class="ell">other-2026-12-02.mp4</td><td class="r num">7.8 GiB</td><td><span class="tag bad">failed</span> <span class="chips" style="display:inline-flex"><span class="tag bad">IA failed · attempt 3 · retry in 38 min</span></span></td><td class="hide-m">other-2026-12-02</td><td class="r"><button class="btn ghost sm">Retry now</button></td></tr>
+<tr class="grp"><td colspan="7">somechannel <span class="mut num">4 files · 17.4 GiB</span></td></tr>
+<tr class="sel"><td><input type="checkbox" checked></td><td class="num">2026-11-28</td><td class="ell">somechannel-2026-11-28.ts</td><td class="r num">4.6 GiB</td><td><span class="tag bad">attention</span><div class="mut ell">the audio format changes mid-file, which an mp4 cannot store: AAC profile 2, 48000 Hz…</div></td><td class="hide-m">somechannel-2026-11-28</td><td class="r"><button class="btn sm">Resolve…</button></td></tr>
+<tr><td><input type="checkbox"></td><td class="num">2026-12-02</td><td class="ell">somechannel-2026-12-02-p2.mp4</td><td class="r num">5.0 GiB</td><td><span class="tag bad">uploaded, problem</span> <span class="chips" style="display:inline-flex"><a class="tag ok">IA ✓</a><a class="tag bad">YouTube problem</a></span><div class="mut ell">YouTube: rejected (duplicate)</div></td><td class="hide-m"><a>somechannel-2026-12-02</a></td><td></td></tr>
+<tr><td><input type="checkbox"></td><td class="num">2026-12-02</td><td class="ell">somechannel-2026-12-02-p3.mp4</td><td class="r num">2.4 GiB</td><td><span class="tag wait">queued</span> <span class="chips" style="display:inline-flex"><span class="tag ok">IA uploaded, verifying</span><span class="tag wait">YouTube queued</span></span></td><td class="hide-m">somechannel-2026-12-02</td><td></td></tr>
+<tr><td><input type="checkbox" disabled></td><td class="num">2026-12-03</td><td class="ell">somechannel-2026-12-03-p1.mp4</td><td class="r num">4.9 GiB</td><td><span class="tag wait">uploading</span> <span class="chips" style="display:inline-flex"><a class="tag ok">IA ✓</a><span class="tag wait">YouTube uploading</span></span></td><td class="hide-m">somechannel-2026-12-03</td><td></td></tr>
+</table>
+
+<h2>Activity <span class="hint">every change made from this page; also in twrec.log</span></h2>
+<table><tr><th>Time</th><th class="hide-m">From</th><th>Action</th><th>Result</th></tr>
+<tr><td class="num">12/03 14:21</td><td class="num hide-m">192.168.1.23</td><td>other: YouTube off</td><td><span class="tag ok">done</span></td></tr>
+<tr><td class="num">12/03 14:20</td><td class="num hide-m">192.168.1.23</td><td>Retry now: other-2026-12-02.mp4 (IA)</td><td><span class="tag ok">queued for the watcher</span></td></tr>
+<tr><td class="num">12/03 13:02</td><td class="num hide-m">127.0.0.1</td><td>Delete: quietguy-2026-11-20.mp4</td><td><span class="tag ok">deleted</span></td></tr>
+<tr><td class="num">12/03 12:58</td><td class="num hide-m">127.0.0.1</td><td>Resolve (remux again): somechannel-2026-11-26.ts</td><td><span class="tag bad">still needs attention</span></td></tr>
+</table>
+</div>
+
+<div class="toast">other: YouTube off · uploads to: IA</div>
+
+<!-- dialogs -->
+<div class="ov" id="d-delete"><div class="dlg">
+ <h3>Delete 2 files?</h3>
+ <p class="mut">Only the local files are deleted. Nothing on IA or YouTube is touched.</p>
+ <table class="mini"><tr><td>other-2026-11-27.mp4</td><td class="r num">5.3 GiB</td><td><span class="tag ok">uploaded, auto-delete in 12.4 h</span></td></tr>
+ <tr><td>somechannel-2026-11-28.ts</td><td class="r num">4.6 GiB</td><td><span class="tag bad">attention</span></td></tr></table>
+ <div class="warn">⚠ 1 of them is not uploaded everywhere yet and will be lost: <b>somechannel-2026-11-28.ts</b></div>
+ <label class="ck"><input type="checkbox" checked> I understand that this file will never be uploaded</label>
+ <div class="acts"><button class="btn ghost">Cancel</button><button class="btn danger">Delete 2 files</button></div>
+</div></div>
+
+<div class="ov" id="d-resolve"><div class="dlg">
+ <h3>Resolve somechannel-2026-11-28.ts</h3>
+ <p class="mut">The mp4 remux failed, so the .ts is kept and not uploaded:</p>
+ <div class="err">the audio format changes mid-file, which an mp4 cannot store: AAC profile 2, 48000 Hz, channel configuration 2 (812345 frames), AAC profile 2, 44100 Hz, channel configuration 2 (2210 frames)</div>
+ <label class="opt"><input type="radio" name="r"><div><b>Remux and check it again</b><div class="mut">e.g. after installing or updating ffmpeg. Runs in the background; the result shows up under Activity.</div></div></label>
+ <label class="opt on"><input type="radio" name="r" checked><div><b>Upload the .ts as it is</b><div class="mut">Plays everywhere the .ts does; IA and YouTube both accept it.</div></div></label>
+ <label class="opt"><input type="radio" name="r"><div><b>Use an mp4 I made</b><div class="mut">Put it in <code>recordings/somechannel/</code> first, then pick it:</div>
+  <select disabled><option>somechannel-2026-11-28.fixed.mp4 (4.5 GiB)</option></select>
+  <div class="mut sm-t">Only checked to have video and audio: you must make sure it is complete.</div></div></label>
+ <div class="acts"><button class="btn ghost">Cancel</button><button class="btn">Upload the .ts</button></div>
+</div></div>
+
+<div class="ov" id="d-auth"><div class="dlg">
+ <h3>Authorize YouTube</h3>
+ <ol class="steps">
+  <li><b>Open Google and allow access</b> with the account of your YouTube channel.<div style="margin-top:6px"><button class="btn">Open Google sign-in ↗</button></div></li>
+  <li><b>Come back here.</b> If this page and twrec run on the same computer, that is all: it finishes by itself.</li>
+  <li><b>On another computer</b>, the last page (<code>http://127.0.0.1:…</code>) will not load. Copy its address and paste it here:
+   <input class="in" style="width:100%;margin-top:6px" value="http://127.0.0.1:41873/?state=Qm1x…&amp;code=4/0AeanS0b…&amp;scope=…"></li>
+ </ol>
+ <div class="acts"><span class="mut sm-t">Waiting for Google… <span class="spin"></span></span><span class="grow"></span><button class="btn ghost">Cancel</button><button class="btn">Finish</button></div>
+</div></div>
+
+<div class="ov solid" id="d-login"><div class="dlg login">
+ <h1 style="margin-bottom:4px">twrec</h1>
+ <p class="mut">This page can make changes. Enter the control token to continue,<br>or <a>view the status page read-only</a>.</p>
+ <input class="in" type="password" placeholder="Control token" value="••••••••••••••••••••••">
+ <label class="ck"><input type="checkbox" checked> Keep me signed in on this browser for 30 days</label>
+ <button class="btn" style="width:100%;margin-top:10px">Sign in</button>
+ <p class="mut sm-t" style="margin-top:14px">Get the token on the machine running twrec:<br><code>twrec web-token</code> (or the link printed when the page starts)</p>
+</div></div>
+
+</main><script>
+const show=()=>{document.querySelectorAll(".ov").forEach(o=>o.style.display=location.hash==="#"+o.id.slice(2)?"flex":"none");
+ document.querySelector(".toast").style.display=location.hash===""?"block":"none"};
+addEventListener("hashchange",show);show();
+document.querySelectorAll(".sw").forEach(s=>s.onclick=()=>s.classList.toggle("on"));
+</script></body></html>
