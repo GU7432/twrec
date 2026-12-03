@@ -67,8 +67,9 @@ const D=t=>{const d=new Date(t*1000);return d.toLocaleString(undefined,{month:"2
 const ST={held:["Not uploading",""],uploaded:["Uploaded","ok"],ready:["Queued","wait"],queued:["Queued","wait"],remuxing:["Remuxing","wait"],uploading:["Uploading","wait"],failed:["Failed","bad"],attention:["Needs attention","bad"],recording:["Recording","wait"]};
 const samples={};
 let TLABEL={ia:"IA",youtube:"YouTube"};
-const SW=c=>!c.upload?`<span class="tag" title="Uploads disabled for this channel (via twrec set-upload or channels.txt)">Not uploading</span>`
- :c.off&&c.off.length?`<span class="tag" title="Not uploaded to these targets (via twrec set-upload -t or channels.txt)">No ${c.off.map(t=>esc(TLABEL[t]||t)).join(", ")}</span>`:"";
+// The channel's own switches that are off (twrec set-upload or channels.txt); "upload" is the master switch
+const SW=c=>(c.off||[]).map(n=>n==="upload"?`<span class="tag" title="Master upload switch off for this channel: recorded and kept locally">Upload off</span>`
+ :`<span class="tag" title="Not uploaded to ${esc(TLABEL[n]||n)} (twrec set-upload ${esc(n)} on to turn it back on)">${esc(TLABEL[n]||n)} off</span>`).join("");
 const M=s=>s<3600?Math.ceil(s/60)+" min":(s/3600).toFixed(1)+" h";
 // One upload target of a file: queued / uploading / failed / uploaded (verifying) / ✓ (verified) / problem
 const TS={pending:["queued","wait"],uploading:["uploading","wait"],failed:["failed","bad"],done:["uploaded","ok"]};
@@ -95,7 +96,7 @@ async function tick(){
  let ur=null;if(s.upload&&s.upload.total){ur=rate("u:"+s.upload.file,s.upload.sent,now,10,2)}
  s.targets.forEach(t=>TLABEL[t.target]=t.label);
  const tg=s.targets.map(t=>t.problem?`<span title="${esc(t.problem)}">${esc(t.label)} waiting</span>`:esc(t.label)).join(", ");
- $("run").innerHTML=s.running?`<span class="dot on"></span>Watching · ${s.upload_enabled&&s.targets.length?"Uploading to "+tg:"Uploads off"}`:`<span class="dot"></span>Watcher not running`;
+ $("run").innerHTML=s.running?`<span class="dot on"></span>Watching · ${s.upload_enabled&&s.targets.length?"Uploading to "+tg:s.upload_master?"Uploads off":"Uploads off (upload = false in config.toml)"}`:`<span class="dot"></span>Watcher not running`;
  $("tgt").innerHTML=s.targets.filter(t=>t.problem).map(t=>`<span class="pill" title="Files for ${esc(t.label)} wait until this is fixed"><span class="dot" style="background:var(--warn)"></span>${esc(t.label)}: ${esc(t.problem)}</span>`).join("");
  $("upd").textContent=s.running&&s.last_check_ago!=null?`Last check ${Math.round(s.last_check_ago)}s ago`:"";
  $("t-rec").textContent=`${recs.length} / ${s.channels.length}`;

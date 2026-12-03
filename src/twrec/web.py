@@ -79,7 +79,8 @@ def web_snapshot(cfg: Config) -> dict:
         chans.append({
             "login": login, "name": c.get("name") or login, "live": bool(c.get("live")),
             "upload": bool(targets), "targets": targets,
-            "off": [t for t in cfg.targets if t not in targets],
+            # the channel's own switches that are off (channels.txt): "upload" is the master switch
+            "off": [n for n, on in cfg.channel_switches(login, opts).items() if not on],
             "title": c.get("title", ""), "game": c.get("game", ""),
             "recording": bool(files), "segments": len(files),
             "bytes": sum(fsize(f) for f in files),
@@ -133,7 +134,7 @@ def web_snapshot(cfg: Config) -> dict:
     return {
         "now": now, "running": bool(pid), "pid": pid,
         "last_check_ago": now - state["last_check"] if state.get("last_check") else None,
-        "upload_enabled": state.get("upload_enabled"),
+        "upload_enabled": state.get("upload_enabled"), "upload_master": cfg.upload,
         "targets": [{"target": t, "label": TARGET_LABELS[t], "enabled": t in cfg.targets,
                      "on": bool(pid) and t in on, "problem": target_problem(cfg, t) if t in cfg.targets else None}
                     for t in TARGETS if t in cfg.targets],

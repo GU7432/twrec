@@ -14,6 +14,8 @@ from .config import (
     TARGET_LABELS,
     TARGETS,
     Config,
+    MASTER,
+    SWITCHES,
     off_token,
     parse_channel_line,
     parse_login,
@@ -35,7 +37,7 @@ from .jobs import (
     watcher_pid,
 )
 from .recorder import Twitch, Watcher
-from .upload import housekeeping, process_job, ready_targets, target_link, target_problem
+from .upload import housekeeping, process_job, ready_targets, target_problem
 from .util import hms, human
 from .web import parse_listen, serve_web
 
@@ -55,8 +57,6 @@ def cmd_init(args) -> None:
 
 def cmd_add(args) -> None:
     cfg = Config(Path(args.config))
-    if getattr(args, "target", None) and not args.no_upload:
-        sys.exit("-t/--target goes with --no-upload: add --no-upload -t youtube CHANNEL")
     current = cfg.channels()
     new = []
     for c in args.channels:
@@ -71,8 +71,7 @@ def cmd_add(args) -> None:
         text = cfg.channels_file.read_text("utf-8") if cfg.channels_file.exists() else ""
         if text and not text.endswith("\n"):
             text += "\n"
-        off = [off_token(t) for t in args.target or []] if args.no_upload and args.target else \
-            [off_token(None)] if args.no_upload else []
+        off = [off_token(n) for n in SWITCHES if getattr(args, f"no_{n}", False)]
         suffix = "".join(f" {t}" for t in off)
         cfg.channels_file.write_text(text + "".join(f"{l}{suffix}\n" for l in new), "utf-8")
         print("Added: " + ", ".join(new) + (f" ({', '.join(off)})" if off else "")
@@ -96,23 +95,38 @@ def cmd_rm(args) -> None:
     print("Removed: " + (", ".join(removed) or "(none)") + " (recordings in progress are not interrupted)")
 
 
+SWITCH_LABELS = {MASTER: "upload", **TARGET_LABELS}
+
+
+def config_switches(cfg: Config) -> dict[str, bool]:
+    """The switches in config.toml: the master switch `upload`, and each target's `enabled`."""
+    return {MASTER: cfg.upload, **{t: t in cfg.targets for t in TARGETS}}
+
+
 def channel_note(cfg: Config, login: str, opts: dict) -> str:
-    """'' for a channel uploaded to every target in use, else e.g. ' (no upload)' or ' (no YouTube)'."""
-    if not cfg.targets:
-        return ""
-    on = cfg.channel_targets(login, opts)
-    if not on:
-        return " (no upload)"
-    off = [TARGET_LABELS[t] for t in cfg.targets if t not in on]
-    return f" (no {', '.join(off)})" if off else ""
+    """The channel's switches that are off, e.g. ' (upload off)' or ' (YouTube off)'; '' if none is."""
+    sw = cfg.channel_switches(login, opts)
+    off = [f"{SWITCH_LABELS[n]} off" for n in SWITCHES if not sw[n]]
+    return f" ({', '.join(off)})" if off else ""
+
+
+def describe_switches(sw: dict[str, bool]) -> str:
+    return " · ".join(f"{SWITCH_LABELS[n]} {'on' if sw[n] else 'off'}" for n in SWITCHES)
 
 
 def cmd_ls(args) -> None:
     cfg = Config(Path(args.config))
     opts = read_channel_opts(cfg.channels_file)
+    if not opts:
+        print("No channels (add some with `twrec add`)")
+        return
+    width = max(20, *(len(c) for c in opts))
+    print(f"config.toml: {describe_switches(config_switches(cfg))}\n")
+    print(f"{'CHANNEL':<{width}}  " + "  ".join(f"{SWITCH_LABELS[n]:<7}" for n in SWITCHES) + "  UPLOADS TO")
     for c in opts:
-        note = channel_note(cfg, c, opts)
-        print(f"{c} {note}" if note else c)
+        sw = cfg.channel_switches(c, opts)
+        to = ", ".join(TARGET_LABELS[t] for t in cfg.channel_targets(c, opts)) or "nowhere (kept locally)"
+        print(f"{c:<{width}}  " + "  ".join(f"{'on' if sw[n] else 'off':<7}" for n in SWITCHES) + f"  {to}")
 
 
 def match_target(entry: dict, target: str) -> bool:
@@ -208,24 +222,30 @@ def cmd_resolve(args) -> None:
 
 
 def cmd_set_upload(args) -> None:
+    """set-upload [upload|ia|youtube] on|off CHANNEL...: one switch, the master switch by default."""
+    words = list(args.words)
+    switch = words.pop(0).lower() if words and words[0].lower() in SWITCHES else MASTER
+    if len(words) < 2 or words[0].lower() not in ("on", "off"):
+        sys.exit(f"usage: twrec set-upload [{'|'.join(SWITCHES)}] on|off CHANNEL...")
+    on = words.pop(0).lower() == "on"
     cfg = Config(Path(args.config))
     opts = read_channel_opts(cfg.channels_file)
-    targets = {l for c in args.channels if (l := parse_login(c))}
+    targets = {l for c in words if (l := parse_login(c))}
     for t in sorted(targets - set(opts)):
         print(f"Not in channel list: {t}")
-    on = args.state == "on"
-    where = TARGET_LABELS[args.target] if args.target else "upload"
-    if args.target and args.target not in cfg.targets:
-        print(f"Note: {where} is not enabled in {cfg.path.name}, so this only takes effect once it is")
-    changed = set_channel_upload(cfg.channels_file, targets & set(opts), on, args.target)
+    changed = set_channel_upload(cfg.channels_file, targets & set(opts), on, switch)
     new = read_channel_opts(cfg.channels_file)
     for t in sorted(targets & set(opts)):
-        print(f"{t}: {where} {'on' if on else 'off'}" + ("" if t in changed else " (unchanged)")
-              + channel_note(cfg, t, new))
+        to = ", ".join(TARGET_LABELS[x] for x in cfg.channel_targets(t, new)) or "nowhere (kept locally)"
+        print(f"{t}: {SWITCH_LABELS[switch]} {'on' if on else 'off'}" + ("" if t in changed else " (unchanged)")
+              + f"; uploads to: {to}")
+    if not config_switches(cfg)[switch]:
+        print(f"Note: {SWITCH_LABELS[switch]} is off in {cfg.path.name}, which applies to every channel")
     if changed:
         print("A running watcher applies this immediately" + (
             "; files kept locally will start uploading" if on else
-            "; the current upload finishes, later files are not uploaded there"))
+            "; the current upload finishes" + ("; later files are kept locally" if switch == MASTER
+                                               else "; later files are not uploaded there")))
 
 
 def cmd_auth(args) -> None:
@@ -238,9 +258,10 @@ def cmd_auth(args) -> None:
         print("IA uses keys, not a login: put access_key and secret_key from "
               "https://archive.org/account/s3.php in the [ia] section of the config")
         return
+    print(f"config.toml: {describe_switches(config_switches(cfg))}")
     for t in TARGETS:
         why = target_problem(cfg, t)
-        state = "not enabled" if t not in cfg.targets else (f"waiting: {why}" if why else "ready")
+        state = f"off ([{t}] enabled = false)" if t not in cfg.targets else (f"waiting: {why}" if why else "ready")
         extra = ""
         if t == "youtube" and not why:
             from .youtube import read_token
@@ -277,6 +298,7 @@ def cmd_status(args) -> None:
               f"uploading to: {', '.join(TARGET_LABELS.get(t, t) for t in on) or 'nowhere (uploads off)'}")
     else:
         print("Watcher: not running (start with `twrec run`)")
+    print(f"config.toml: {describe_switches(config_switches(cfg))}")
     for t in cfg.targets:
         if why := target_problem(cfg, t):
             print(f"{TARGET_LABELS[t]} uploads waiting: {why}")
@@ -348,12 +370,14 @@ def cmd_status(args) -> None:
 def cmd_upload(args) -> None:
     """Upload pending files without watching (pairs with `run --no-upload`)."""
     cfg = Config(Path(args.config))
-    only = [args.target] if args.target else None
-    ready = [t for t in ready_targets(cfg, {}) if only is None or t in only]
+    if not cfg.upload:
+        sys.exit(f"Uploads are off in {cfg.path.name} (upload = false)")
+    only = [t for t in cfg.targets if not getattr(args, f"no_{t}", False)]
+    ready = [t for t in ready_targets(cfg, {}) if t in only]
     if not ready:
         sys.exit("Nothing can be uploaded: " + ("; ".join(
-            f"{TARGET_LABELS[t]}: {target_problem(cfg, t) or 'ready'}" for t in cfg.targets)
-            or "no upload target is enabled in the config"))
+            f"{TARGET_LABELS[t]}: {target_problem(cfg, t) or 'ready'}" for t in only)
+            or "every upload target is off"))
 
     def progress(sent, total):
         print(f"\r  {100 * sent / total:5.1f}%  {human(sent)} / {human(total)}", end="", flush=True)
@@ -378,20 +402,25 @@ def main() -> None:
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init", help="create config.toml and channels.txt").set_defaults(fn=cmd_init)
     r = sub.add_parser("run", help="watch and record (foreground; Ctrl+C to stop)")
-    r.add_argument("--no-upload", action="store_true", help="record only, do not upload")
+    r.add_argument("--no-upload", action="store_true", help="record only, do not upload (master switch for this run)")
+    for t in TARGETS:
+        r.add_argument(f"--no-{t}", action="store_true", help=f"do not upload to {TARGET_LABELS[t]} in this run")
     r.add_argument("--web", metavar="[HOST:]PORT", help="also serve the status page, e.g. 8787 (binds 127.0.0.1 by default)")
-    r.set_defaults(fn=lambda a: Watcher(Config(Path(a.config)), not a.no_upload).run(a.web))
+    r.set_defaults(fn=lambda a: Watcher(Config(Path(a.config)), not a.no_upload,
+                                        skip=[t for t in TARGETS if getattr(a, f"no_{t}")]).run(a.web))
     sub.add_parser("status", help="show watcher/recording/upload status").set_defaults(fn=cmd_status)
     a = sub.add_parser("add", help="add channels")
     a.add_argument("channels", nargs="+")
-    a.add_argument("--no-upload", action="store_true", help="record these channels without uploading")
-    a.add_argument("-t", "--target", choices=TARGETS, action="append",
-                   help="with --no-upload: only do not upload to this target (repeatable)")
+    a.add_argument("--no-upload", action="store_true", help="master switch off: record only, keep the files")
+    for t in TARGETS:
+        a.add_argument(f"--no-{t}", action="store_true", help=f"do not upload these channels to {TARGET_LABELS[t]}")
     a.set_defaults(fn=cmd_add)
-    s = sub.add_parser("set-upload", help="turn uploads on/off per channel: set-upload on|off [-t TARGET] CHANNEL...")
-    s.add_argument("state", choices=["on", "off"])
-    s.add_argument("channels", nargs="+")
-    s.add_argument("-t", "--target", choices=TARGETS, help="only this upload target (default: all)")
+    s = sub.add_parser("set-upload", help="turn one upload switch on/off per channel: "
+                       f"set-upload [{'|'.join(SWITCHES)}] on|off CHANNEL...",
+                       usage=f"twrec set-upload [{'|'.join(SWITCHES)}] on|off CHANNEL...",
+                       description="Each channel has its own switches: upload (the master switch; the default "
+                       "here) and one per target. They are independent: turning one on or off leaves the others.")
+    s.add_argument("words", nargs="+", metavar=f"[{'|'.join(SWITCHES)}] on|off CHANNEL")
     s.set_defaults(fn=cmd_set_upload)
     au = sub.add_parser("auth", help="show which upload targets are ready, or authorize one: auth youtube")
     au.add_argument("target", nargs="?", choices=TARGETS)
@@ -426,7 +455,8 @@ def main() -> None:
     c.set_defaults(fn=cmd_check)
     u = sub.add_parser("upload", help="process the upload queue only (no watching)")
     u.add_argument("--retry", action="store_true", help="retry failed jobs immediately too")
-    u.add_argument("-t", "--target", choices=TARGETS, help="only upload to this target")
+    for t in TARGETS:
+        u.add_argument(f"--no-{t}", action="store_true", help=f"do not upload to {TARGET_LABELS[t]} now")
     u.set_defaults(fn=cmd_upload)
     w = sub.add_parser("web", help="serve the status page (read-only; can run separately from run)")
     w.add_argument("listen", nargs="?", default="8787", metavar="[HOST:]PORT",

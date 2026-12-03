@@ -25,8 +25,8 @@ uv run twrec run              # 前景監控，Ctrl+C 停止（會等 streamlink
 uv run twrec status           # 頻道/錄製中/上傳進度/失敗佇列
 uv run twrec ls | add | rm    # 管理頻道，執行中的 run 會在下次檢查時套用
 uv run twrec check [頻道…]    # 單次檢查是否開播
-uv run twrec upload [--retry] [-t 目標]  # 只上傳佇列中的檔案（搭配 run --no-upload）
-uv run twrec set-upload on|off [-t 目標] 頻道…  # 個別頻道的上傳開關，見下方
+uv run twrec upload [--retry] [--no-ia|--no-youtube]  # 只上傳佇列中的檔案（搭配 run --no-upload）
+uv run twrec set-upload [upload|ia|youtube] on|off 頻道…  # 個別頻道的上傳開關，見下方
 uv run twrec auth [youtube]   # 查看哪些上傳目標可用／授權 YouTube
 uv run twrec files [頻道…]    # 列出本機所有錄製檔與狀態，見下方
 uv run twrec delete 頻道 日期|檔名…  # 刪除本機錄製檔，見下方
@@ -35,30 +35,47 @@ uv run twrec resolve 檔案 …   # 處理轉 mp4 失敗的檔案，見下方
 
 想常駐的話，用 tmux 或 systemd user service 執行 `uv run --project /path/to/twitch-recoder twrec -c /path/to/config.toml run` 即可。
 
-## 個別頻道的上傳開關
+## 上傳開關
 
-`run --no-upload` 會關掉所有頻道的上傳。如果只想關掉某些頻道：
+上傳有三個開關：**`upload`**（總開關）、**`ia`** 與 **`youtube`**（每個目標一個）。每一層都有同名的這三個開關，而且彼此獨立：關掉再打開其中一個，不會改到其他的。檔案只有在各層、所有相關的開關都開著時，才會上傳到該目標。
+
+| 層級 | `upload`（總開關） | `ia` | `youtube` |
+| --- | --- | --- | --- |
+| 全部：`config.toml` | `upload = false` | `[ia] enabled = false` | `[youtube] enabled = false`（預設） |
+| 單一頻道：`channels.txt` | `no-upload` | `no-ia` | `no-youtube` |
+| 單次執行：`twrec run` | `--no-upload` | `--no-ia` | `--no-youtube` |
 
 ```sh
-uv run twrec add --no-upload somechannel     # 加入頻道，只錄不上傳
-uv run twrec set-upload off somechannel      # 關閉已存在頻道的上傳
-uv run twrec set-upload on somechannel       # 重新開啟
-uv run twrec ls                              # 關閉上傳的頻道會標「(no upload)」
+uv run twrec set-upload off somechannel          # 單一頻道的總開關（等同 `set-upload upload off`）
+uv run twrec set-upload youtube off somechannel  # 只關 YouTube，這個頻道仍會傳 IA
+uv run twrec set-upload ia on somechannel        # 把 IA 開回來
+uv run twrec add --no-youtube somechannel        # 加入頻道時就關掉某個開關（--no-upload / --no-ia / --no-youtube）
+uv run twrec ls                                  # 每個頻道的開關，以及實際會上傳到哪裡
 ```
-
-或直接編輯 `channels.txt`，在頻道後面加上 `no-upload`：
 
 ```text
-somechannel
-other no-upload   # 只錄不上傳
+config.toml: upload on · IA on · YouTube on
+
+CHANNEL               upload   IA       YouTube  UPLOADS TO
+somechannel           on       on       off      IA
+other                 off      on       off      nowhere (kept locally)
 ```
 
-- 關閉上傳時照常錄製，分段、改名也都照常，只是檔案留在 `recordings/`，不上傳也不刪除
-- 重新開啟後，留在本機的檔案會自動接著上傳
-- 執行中的 run 會立即套用；正在上傳的那個檔案會傳完，之後的檔案才留在本機
-- `twrec upload` 也會跳過這些頻道；`twrec status` 與狀態網頁會把它們的檔案顯示為「Not uploading」
-- 狀態網頁只顯示開關狀態，要切換請用 CLI 或改 `channels.txt`
-- 只想對某頻道關掉其中一個目標（例如 YouTube），見[上傳目標與 YouTube](#上傳目標與-youtube)
+或直接編輯 `channels.txt`：
+
+```text
+somechannel no-youtube        # 只傳 IA
+other no-upload no-youtube    # 只錄、留在本機；之後打開總開關時只會傳 IA
+```
+
+各開關的效果：
+
+- **總開關關閉**（`upload`，任一層）：錄製、分段、改名、轉檔都照常，但檔案留在 `recordings/`，不上傳也不刪除。打開後會自動接著上傳。`twrec status`、`twrec files` 與狀態網頁顯示為 `held`／「Not uploading」
+- **頻道關閉某個目標**（`no-ia`／`no-youtube`）：該頻道的檔案不傳到那裡，也不會為它保留：其他目標傳完就算完成（`keep_hours` 後刪除）。重新開啟只對還在佇列中的檔案有效，不會補傳已經傳完其他目標的檔案
+- **`config.toml` 關閉某個目標**：同上，套用到所有頻道
+- **單次執行關閉某個目標**（`run --no-ia`）則不同：檔案會為它保留（跟總開關一樣），之後的 run 或 `twrec upload` 會補傳。`twrec upload --no-ia`／`--no-youtube` 也一樣
+- 執行中的 run 會立即套用 `channels.txt` 的變更；正在上傳的檔案會傳完。改 `config.toml` 要重新啟動
+- 狀態網頁只顯示開關狀態（頻道旁的「Upload off」「YouTube off」），要切換請用 CLI 或改 `channels.txt`
 
 ## 之後再上傳沒上傳的檔案
 
@@ -69,7 +86,7 @@ other no-upload   # 只錄不上傳
 | 當初怎麼關的 | 之後怎麼上傳 |
 | --- | --- |
 | 個別頻道（`set-upload off`、`add --no-upload` 或 `channels.txt` 的 `no-upload`） | 先 `uv run twrec set-upload on <頻道>`，再執行 `uv run twrec upload`；或讓 `run`（不加 `--no-upload`）自動接手 |
-| 整體關閉（`run --no-upload`） | 執行 `uv run twrec upload`，或拿掉 `--no-upload` 重新啟動 `run` |
+| 整體關閉（`run --no-upload`，或 `config.toml` 的 `upload = false`） | 執行 `uv run twrec upload`，或拿掉 `--no-upload` 重新啟動 `run`（`upload = false` 的話要先改成 `true`） |
 
 ```sh
 uv run twrec set-upload on somechannel   # 只有個別頻道關閉時才需要這步
@@ -160,20 +177,9 @@ uv run twrec resolve somechannel-2026-11-28 --upload-ts        # 直接上傳 .t
 
 一個錄製檔可以上傳到多個目標：Internet Archive（`[ia]`，預設開啟）與 YouTube（`[youtube]`，預設關閉）。每個目標的狀態分開記在錄製檔的 `*.job.json` 裡：一個失敗或在等待，不會卡住其他目標，失敗的目標也會各自重試。本機檔案只有在**所有**上傳過的目標都確認收到（IA：MD5；YouTube：處理完成），且距離最後一次上傳超過 `keep_hours` 後才會刪除。
 
-頻道會上傳到哪些目標：`config.toml` 中啟用的所有目標，扣掉該頻道關閉的：
-
-```sh
-uv run twrec set-upload off -t youtube somechannel   # 這個頻道只傳 IA
-uv run twrec set-upload on -t youtube somechannel
-uv run twrec add --no-upload -t ia somechannel       # 加入只傳 YouTube 的頻道
-uv run twrec upload -t youtube                       # 現在只處理 YouTube 的上傳
-uv run twrec auth                                    # 哪些目標可以上傳、不行的原因
-```
-
-在 `channels.txt` 寫成 `somechannel no-youtube` 或 `somechannel no-ia`（`no-upload` 仍是全部關閉）。
+每個頻道上傳到哪些目標，由[上傳開關](#上傳開關)決定。`uv run twrec auth` 會顯示哪些目標可以上傳、不行的原因。
 
 - 啟用了但還沒設定好的目標（沒有金鑰、還沒授權）會被等待：檔案會為它保留，設定好後自動上傳。`twrec status`、`twrec auth` 與狀態網頁會顯示缺了什麼
-- 對某頻道關閉一個目標後，它的檔案不再為該目標保留，傳完其他目標就算完成。開啟目標只對還在佇列中的檔案有效，不會補傳已經傳完其他目標的檔案
 - `twrec status`、`twrec files` 與狀態網頁會分別顯示每個檔案在各目標的狀態，例如 `IA ✓ · YouTube failed`，並附上 IA item 與影片的連結
 
 ### 設定 YouTube
@@ -265,7 +271,7 @@ ia upload <直播主>-<YYYY-MM-DD> <檔案.mp4> \
 
 ## 其他檔案
 
-- `channels.txt`：頻道清單，一行一個（登入名或網址）；行尾加 `no-upload` 表示該頻道不上傳，`#` 之後是註解
+- `channels.txt`：頻道清單，一行一個（登入名或網址），後面可加上關閉的開關（`no-upload`、`no-ia`、`no-youtube`），`#` 之後是註解
 - `recordings/<頻道>/`：錄製中的檔案叫做 `rec_*.ts`，錄完才改名；旁邊的 `*.job.json` 記錄上傳狀態
 - `uploaded.jsonl`：上傳紀錄，每個檔案的每個目標各一筆；`youtube_token.json`：YouTube 授權（請勿外流）；`history.jsonl`：錄製紀錄；`twrec.log`：執行紀錄；`recordings/<頻道>/streamlink.log`：streamlink 輸出
 

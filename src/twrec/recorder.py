@@ -338,10 +338,13 @@ class Session(threading.Thread):
 
 
 class Watcher:
-    def __init__(self, cfg: Config, upload: bool):
+    def __init__(self, cfg: Config, upload: bool, skip=()):
         self.cfg = cfg
         self.twitch = Twitch(cfg.auth_token)
-        self.upload = upload and bool(cfg.targets)
+        # The run's own switches (run --no-upload / --no-<target>): files wait for what is off, as with
+        # the config's master switch, instead of being finished without it
+        self.run_targets = [t for t in cfg.targets if t not in skip]
+        self.upload = upload and cfg.upload and bool(self.run_targets)
         self.target_warnings: dict = {}  # ready_targets logs each target's problem once
         self.stop_ev = threading.Event()
         self.wake_ev = threading.Event()
@@ -429,7 +432,8 @@ class Watcher:
                         log.exception("Error while processing job %s", path.name)
                     continue
                 try:
-                    did |= process_job(self.cfg, path, progress, on_start=on_start, opts=upload_opts)
+                    did |= process_job(self.cfg, path, progress, on_start=on_start, opts=upload_opts,
+                                       only=self.run_targets)
                 except Exception:
                     log.exception("Error while processing job %s", path.name)
                 finally:
@@ -462,7 +466,7 @@ class Watcher:
             }
         write_json(self.cfg.state_file, {
             "pid": os.getpid(), "updated": time.time(), "last_check": self.last_check,
-            "upload_enabled": self.upload, "targets": self.cfg.targets if self.upload else [],
+            "upload_enabled": self.upload, "targets": self.run_targets if self.upload else [],
             "channels": chans, "upload": self.upload_state,
         }, sync=False)  # only for `twrec status`, and written every few seconds
 
@@ -501,7 +505,7 @@ class Watcher:
                else "no segmenting")
         log.info("Watching %d channels (checking every %ds, %s), uploading to: %s",
                  len(cfg.channels()), cfg.check_interval, seg,
-                 ", ".join(TARGET_LABELS[t] for t in cfg.targets) if self.upload else "nowhere (uploads off)")
+                 ", ".join(TARGET_LABELS[t] for t in self.run_targets) if self.upload else "nowhere (uploads off)")
         if cfg.remux_mp4:
             for tool in ("ffmpeg", "ffprobe"):
                 if not shutil.which(tool):

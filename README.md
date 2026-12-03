@@ -25,8 +25,8 @@ In another terminal:
 uv run twrec status           # channels / recording / upload progress / failed queue
 uv run twrec ls | add | rm    # manage channels; a running `run` picks changes up on its next check
 uv run twrec check [channel…] # one-off live check
-uv run twrec upload [--retry] [-t TARGET]  # only process the upload queue (pairs with run --no-upload)
-uv run twrec set-upload on|off [-t TARGET] <channel>…  # per-channel upload switch, see below
+uv run twrec upload [--retry] [--no-ia|--no-youtube]  # only process the upload queue (pairs with run --no-upload)
+uv run twrec set-upload [upload|ia|youtube] on|off <channel>…  # per-channel upload switches, see below
 uv run twrec auth [youtube]   # show which upload targets are ready / authorize YouTube
 uv run twrec files [channel…] # list every recording on disk with its state, see below
 uv run twrec delete <channel> <date|file>…  # delete local recordings, see below
@@ -35,30 +35,47 @@ uv run twrec resolve <file> …  # deal with a failed mp4 remux, see below
 
 To keep it running, use tmux or a systemd user service running `uv run --project /path/to/twitch-recoder twrec -c /path/to/config.toml run`.
 
-## Per-channel upload switch
+## Upload switches
 
-`run --no-upload` turns uploading off for everything. To turn it off for only some channels:
+Uploading has three switches: **`upload`** (the master switch), **`ia`** and **`youtube`** (one per target). They exist with the same names at each level, and each one is independent: turning one off and on again never changes the others. A file goes to a target only if every switch for it is on, at every level.
+
+| Level | `upload` (master) | `ia` | `youtube` |
+| --- | --- | --- | --- |
+| Everything: `config.toml` | `upload = false` | `[ia] enabled = false` | `[youtube] enabled = false` (the default) |
+| One channel: `channels.txt` | `no-upload` | `no-ia` | `no-youtube` |
+| One run: `twrec run` | `--no-upload` | `--no-ia` | `--no-youtube` |
 
 ```sh
-uv run twrec add --no-upload somechannel     # add a channel that is recorded but not uploaded
-uv run twrec set-upload off somechannel      # turn uploading off for an existing channel
-uv run twrec set-upload on somechannel       # turn it back on
-uv run twrec ls                              # channels with uploading off are marked "(no upload)"
+uv run twrec set-upload off somechannel          # master switch of one channel (same as `set-upload upload off`)
+uv run twrec set-upload youtube off somechannel  # only YouTube; the channel still goes to IA
+uv run twrec set-upload ia on somechannel        # IA back on
+uv run twrec add --no-youtube somechannel        # add a channel with a switch off (--no-upload / --no-ia / --no-youtube)
+uv run twrec ls                                  # every channel's switches and where it uploads to
 ```
-
-Or edit `channels.txt` directly and add `no-upload` after the channel:
 
 ```text
-somechannel
-other no-upload   # recorded, not uploaded
+config.toml: upload on · IA on · YouTube on
+
+CHANNEL               upload   IA       YouTube  UPLOADS TO
+somechannel           on       on       off      IA
+other                 off      on       off      nowhere (kept locally)
 ```
 
-- With uploading off, the channel is still recorded and its files go through segmenting and renaming as usual, but they stay in `recordings/` and are not uploaded or deleted
-- Turn it back on and the files kept on disk are uploaded automatically
-- A running `run` applies the change immediately. A file already uploading finishes; later files are kept on disk
-- `twrec upload` skips these channels too. `twrec status` and the status page show their files as "Not uploading"
-- The status page only shows the switch state; changes are made through the CLI or `channels.txt`
-- To turn off only one target (e.g. YouTube) for a channel, see [Upload targets and YouTube](#upload-targets-and-youtube)
+Or edit `channels.txt` directly:
+
+```text
+somechannel no-youtube        # IA only
+other no-upload no-youtube    # recorded, kept locally; when uploads are turned on again, it goes to IA only
+```
+
+What the switches do:
+
+- **Master switch off** (`upload`, at any level): recording, segmenting, renaming and remuxing go on as usual, but the files stay in `recordings/` and are neither uploaded nor deleted. Turn it back on and they are uploaded automatically. `twrec status`, `twrec files` and the status page show them as `held` / "Not uploading"
+- **A target off for a channel** (`no-ia` / `no-youtube`): that channel's files do not go there, and are not kept for it: once the other targets have them, they are done (and deleted after `keep_hours`). Turning the target back on applies to files still in the queue, not to ones that were already uploaded everywhere else
+- **A target off in `config.toml`**: the same, for every channel
+- **A target off for one run** (`run --no-ia`) is different: files are kept for it, as with the master switch, so a later run or `twrec upload` uploads them there. `twrec upload --no-ia` / `--no-youtube` works the same way
+- A running `run` applies `channels.txt` changes immediately; a file already uploading finishes. `config.toml` changes need a restart
+- The status page only shows the switches ("Upload off", "YouTube off" next to the channel); changes are made through the CLI or `channels.txt`
 
 ## Uploading skipped recordings later
 
@@ -69,7 +86,7 @@ Depending on how uploading was turned off:
 | How it was turned off | How to upload later |
 | --- | --- |
 | Per channel (`set-upload off`, `add --no-upload`, or `no-upload` in `channels.txt`) | First `uv run twrec set-upload on <channel>`, then run `uv run twrec upload`; or let `run` (without `--no-upload`) pick them up |
-| Globally (`run --no-upload`) | Run `uv run twrec upload`, or restart `run` without `--no-upload` |
+| Globally (`run --no-upload`, or `upload = false` in `config.toml`) | Run `uv run twrec upload`, or restart `run` without `--no-upload` (with `upload = false`: set it to `true` first) |
 
 ```sh
 uv run twrec set-upload on somechannel   # only needed if the channel itself has uploading off
@@ -160,20 +177,9 @@ uv run twrec resolve somechannel-2026-11-28 --upload-ts        # upload the .ts 
 
 A recording can go to several upload targets: the Internet Archive (`[ia]`, on by default) and YouTube (`[youtube]`, off by default). Each target is tracked separately in the recording's `*.job.json`: one failing or waiting does not hold up the others, and a failed target is retried on its own. The local file is only deleted once **every** target it went to has confirmed it (IA: MD5; YouTube: finished processing) and `keep_hours` has passed since the last upload.
 
-Which targets a channel goes to: every target enabled in `config.toml`, minus the ones turned off for that channel:
-
-```sh
-uv run twrec set-upload off -t youtube somechannel   # this channel only goes to IA
-uv run twrec set-upload on -t youtube somechannel
-uv run twrec add --no-upload -t ia somechannel       # add a channel that only goes to YouTube
-uv run twrec upload -t youtube                       # only process the YouTube uploads now
-uv run twrec auth                                    # which targets are ready, and why not
-```
-
-In `channels.txt` that is `somechannel no-youtube` or `somechannel no-ia` (`no-upload` still turns off all of them).
+Which targets each channel goes to is set with the [upload switches](#upload-switches). `uv run twrec auth` shows which targets are ready, and why not.
 
 - A target that is enabled but not set up yet (no keys, not authorized) is waited for: files are kept for it, and uploaded once it is ready. `twrec status`, `twrec auth` and the status page say what is missing
-- Turning a target off for a channel lets its files finish without that target (they are no longer kept for it). Turning a target on applies to files still in the queue, not to ones that were already uploaded everywhere else
 - `twrec status`, `twrec files` and the status page show each target's state per file, e.g. `IA ✓ · YouTube failed`, with links to the IA item and the video
 
 ### Setting up YouTube
@@ -265,7 +271,7 @@ ia upload <streamer>-<YYYY-MM-DD> <file.mp4> \
 
 ## Other files
 
-- `channels.txt`: channel list, one per line (login or URL); a trailing `no-upload` turns off uploading for that channel; `#` starts a comment
+- `channels.txt`: channel list, one per line (login or URL), optionally followed by the switches that are off (`no-upload`, `no-ia`, `no-youtube`); `#` starts a comment
 - `recordings/<channel>/`: files being recorded are named `rec_*.ts` and renamed when finished; the adjacent `*.job.json` tracks upload state
 - `uploaded.jsonl`: upload log, one entry per file and target; `youtube_token.json`: YouTube authorization (private); `history.jsonl`: recording history; `twrec.log`: run log; `recordings/<channel>/streamlink.log`: streamlink output
 

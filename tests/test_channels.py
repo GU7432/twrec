@@ -70,20 +70,20 @@ def test_unlisted_channels_default_to_upload_on(make_cfg):
     assert cfg.upload_on("someone_else")
 
 
-@pytest.mark.parametrize("before, on, target, after", [
+@pytest.mark.parametrize("before, on, switch, after", [
     ("foo", False, "youtube", "foo no-youtube"),
     ("foo no-youtube", True, "youtube", "foo"),
-    ("foo no-youtube", False, "ia", "foo no-upload"),  # every target off
-    ("foo no-upload", True, "youtube", "foo no-ia"),  # only that one on
-    ("foo no-upload", False, "youtube", "foo no-upload"),
-    ("foo no-ia", True, None, "foo"),
-    ("foo no-ia", False, None, "foo no-upload"),
-    ("foo quiet no-ia  # x", False, "youtube", "foo quiet no-upload  # x"),  # other words are kept
+    ("foo no-youtube", False, "ia", "foo no-ia no-youtube"),  # each switch on its own
+    ("foo no-upload", True, "youtube", "foo no-upload"),  # unchanged: the master switch stays off
+    ("foo no-upload no-youtube", True, None, "foo no-youtube"),  # master on: YouTube stays off
+    ("foo no-ia", False, None, "foo no-upload no-ia"),
+    ("foo no-ia", False, "upload", "foo no-upload no-ia"),  # "upload" is the master switch's name
+    ("foo quiet no-ia  # x", False, "youtube", "foo quiet no-ia no-youtube  # x"),  # other words are kept
 ])
-def test_set_upload_per_target(tmp_path, before, on, target, after):
+def test_switches_are_independent(tmp_path, before, on, switch, after):
     path = tmp_path / "channels.txt"
     path.write_text(before + "\n")
-    changed = twrec.config.set_channel_upload(path, {"foo"}, on, target)
+    changed = twrec.config.set_channel_upload(path, {"foo"}, on, switch)
     assert path.read_text() == after + "\n"
     assert changed == ([] if before == after else ["foo"])
 
@@ -96,12 +96,37 @@ def test_channel_targets(make_cfg):
     assert make_cfg().targets == ["ia"]  # YouTube is off unless enabled
 
 
-def test_ls_and_add_per_target(make_cfg, capsys):
+def test_channel_targets_follow_every_switch(make_cfg):
+    cfg = make_cfg(ia="[youtube]\nenabled = true")
+    cfg.channels_file.write_text("a\nb no-upload no-youtube\n")
+    assert cfg.channel_switches("b") == {"upload": False, "ia": True, "youtube": False}
+    assert cfg.channel_targets("b") == []
+    twrec.config.set_channel_upload(cfg.channels_file, {"b"}, True)
+    assert cfg.channel_targets("b") == ["ia"]  # the YouTube switch was kept while uploads were off
+    master_off = make_cfg(top="remux_mp4 = false\nupload = false", ia="[youtube]\nenabled = true")
+    assert master_off.channel_targets("a") == [] and master_off.targets == ["ia", "youtube"]
+
+
+def test_add_set_upload_and_ls(make_cfg, capsys):
     cfg = make_cfg(ia="[youtube]\nenabled = true")
     cfg.channels_file.write_text("")
-    twrec.cli.cmd_add(SimpleNamespace(config=str(cfg.path), channels=["foo"], no_upload=True, target=["youtube"]))
-    twrec.cli.cmd_add(SimpleNamespace(config=str(cfg.path), channels=["bar"], no_upload=True, target=None))
-    assert cfg.channels_file.read_text() == "foo no-youtube\nbar no-upload\n"
+    add = dict(config=str(cfg.path), no_upload=False, no_ia=False, no_youtube=False)
+    twrec.cli.cmd_add(SimpleNamespace(**{**add, "channels": ["foo"], "no_youtube": True}))
+    twrec.cli.cmd_add(SimpleNamespace(**{**add, "channels": ["bar"], "no_upload": True, "no_ia": True}))
+    assert cfg.channels_file.read_text() == "foo no-youtube\nbar no-upload no-ia\n"
+
+    def set_upload(*words):
+        twrec.cli.cmd_set_upload(SimpleNamespace(config=str(cfg.path), words=list(words)))
+
+    set_upload("on", "bar")  # the master switch, as before there were several targets
+    set_upload("youtube", "off", "bar")
+    set_upload("IA", "on", "bar")
+    assert cfg.channels_file.read_text() == "foo no-youtube\nbar no-youtube\n"
+    with pytest.raises(SystemExit):
+        set_upload("twitter", "off", "bar")
     capsys.readouterr()
     twrec.cli.cmd_ls(SimpleNamespace(config=str(cfg.path)))
-    assert capsys.readouterr().out == "foo  (no YouTube)\nbar  (no upload)\n"
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == "config.toml: upload on · IA on · YouTube on"
+    assert out[3].split() == ["foo", "on", "on", "off", "IA"]
+    assert out[4].split() == ["bar", "on", "on", "off", "IA"]

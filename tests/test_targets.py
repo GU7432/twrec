@@ -168,7 +168,7 @@ def test_upload_command_can_be_limited_to_one_target(both, make_job, clock, fake
     cfg = both()
     path = make_job(cfg)
     monkeypatch.setattr(twrec.cli, "housekeeping", lambda *a, **k: None)
-    twrec.cli.cmd_upload(SimpleNamespace(config=str(cfg.path), retry=False, target="youtube"))
+    twrec.cli.cmd_upload(SimpleNamespace(config=str(cfg.path), retry=False, no_ia=True, no_youtube=False))
     assert fake.calls == ["youtube"]
     assert load(path)["targets"]["youtube"]["status"] == "done"
 
@@ -230,6 +230,8 @@ def test_page_and_status_show_each_target(both, make_job, clock, fake, capsys):
                                             "file": "foo-2026-01-02.ts"}) + "\n")
     page = twrec.web.web_snapshot(cfg)
     assert [c["off"] for c in page["channels"]] == [[], ["youtube"]]
+    cfg.channels_file.write_text("foo\nbar no-upload no-youtube\n")
+    assert [c["off"] for c in twrec.web.web_snapshot(cfg)["channels"]] == [[], ["upload", "youtube"]]
     (q,) = page["queue"]
     assert q["view"] == "failed"
     assert [(t["label"], t["status"]) for t in q["targets"]] == [("IA", "done"), ("YouTube", "failed")]
@@ -240,7 +242,8 @@ def test_page_and_status_show_each_target(both, make_job, clock, fake, capsys):
     capsys.readouterr()
     twrec.cli.cmd_status(SimpleNamespace(config=str(cfg.path)))
     out = capsys.readouterr().out
-    assert "bar (no YouTube)" in out
+    assert "bar (upload off, YouTube off)" in out
+    assert "config.toml: upload on · IA on · YouTube on" in out
     assert "✗ foo-2026-01-02.ts  YouTube failed 1 time(s), retrying in 5 min: down" in out
 
 
@@ -465,3 +468,23 @@ def test_auth_youtube_saves_a_private_token(make_cfg, monkeypatch, capsys):
     assert (tok["refresh_token"], tok["channel_title"]) == ("rt", "My channel")
     assert cfg.yt_token_file.stat().st_mode & 0o777 == 0o600
     assert twrec.upload.target_problem(cfg, "youtube") is None
+
+
+def test_master_switch_in_the_config_keeps_every_file(make_cfg, make_job, clock, fake):
+    cfg = make_cfg(top="remux_mp4 = false\nupload = false", ia=BOTH)
+    path = make_job(cfg)
+    twrec.upload.process_job(cfg, path, no_progress)  # only finalizes it
+    assert fake.calls == [] and path.exists()
+    assert twrec.jobs.local_files(cfg)[0]["status"] == "held"
+
+
+def test_a_run_without_one_target_keeps_files_for_it(both, make_job, clock, fake, monkeypatch):
+    import twrec.recorder
+    cfg = both()
+    path = make_job(cfg)
+    watcher = twrec.recorder.Watcher(cfg, upload=True, skip=["youtube"])
+    monkeypatch.setattr(watcher.stop_ev, "wait", lambda timeout: watcher.stop_ev.set())
+    monkeypatch.setattr(twrec.recorder, "housekeeping", lambda *a, **k: None)
+    watcher.worker()
+    assert fake.calls == ["ia"] and path.exists()  # kept for YouTube, which only this run skips
+    assert load(path)["targets"]["ia"]["status"] == "done"
