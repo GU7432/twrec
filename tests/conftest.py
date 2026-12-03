@@ -20,6 +20,7 @@ def isolated(monkeypatch):
         raise AssertionError("unexpected network request")
 
     monkeypatch.setattr(requests.Session, "request", blocked)
+    twrec.util.STOP.clear()  # a test that stops twrec must not stop the next one
     monkeypatch.delenv("IA_ACCESS_KEY", raising=False)
     monkeypatch.delenv("IA_SECRET_KEY", raising=False)
 
@@ -61,6 +62,7 @@ def clock(monkeypatch):
 
     monkeypatch.setattr(time, "time", lambda: c.now)
     monkeypatch.setattr(time, "sleep", sleep)
+    monkeypatch.setattr(twrec.util, "pause", sleep)  # waits between retries, which a stop would cut short
     return c
 
 

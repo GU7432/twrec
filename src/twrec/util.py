@@ -5,6 +5,9 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import signal
+import subprocess
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -88,3 +91,84 @@ def parse_time(s: str) -> datetime:
         return datetime.fromisoformat(s.replace("Z", "+00:00"))
     except ValueError:
         return datetime.now(timezone.utc)
+
+
+# ───────────────────────── Stopping ─────────────────────────
+# Set when `twrec run` is told to stop: long-running work (uploads, hashing, waits between retries)
+# then gives up with Stopped, and the ffmpeg/ffprobe children are stopped. What was given up is picked
+# up again on the next run, and does not count as a failure.
+
+STOP = threading.Event()
+
+
+class Stopped(Exception):
+    """Work was given up because twrec is stopping."""
+
+
+def check_stop() -> None:
+    if STOP.is_set():
+        raise Stopped
+
+
+def pause(sec: float) -> None:
+    """Sleep, but raise Stopped as soon as twrec is stopping."""
+    if STOP.wait(sec):
+        raise Stopped
+
+
+_children: set = set()
+_children_lock = threading.Lock()
+
+
+class Child(subprocess.Popen):
+    """A helper process (ffmpeg, ffprobe). It gets its own session like streamlink, so a Ctrl+C in the
+    terminal only reaches twrec, which then stops it itself (stop_children), whoever sent the signal.
+    Use it in a with block: if the block raises (e.g. Ctrl+C in a CLI command), the process is killed
+    instead of being left running."""
+
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("start_new_session", True)
+        super().__init__(*args, **kwargs)
+        with _children_lock:
+            _children.add(self)
+        if STOP.is_set():
+            self.terminate()
+
+    def __exit__(self, exc_type, *rest):
+        try:
+            if exc_type is not None and self.poll() is None:
+                self.kill()
+            return super().__exit__(exc_type, *rest)
+        finally:
+            with _children_lock:
+                _children.discard(self)
+
+
+def run(cmd: list[str], capture_output: bool = False, text: bool = False, errors: str | None = None,
+        **kwargs) -> subprocess.CompletedProcess:
+    """subprocess.run, with the process as a Child."""
+    if capture_output:
+        kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    with Child(cmd, text=text or errors is not None, errors=errors, **kwargs) as p:
+        out, err = p.communicate()
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+
+def stop_children(sig: int = signal.SIGTERM) -> list[str]:
+    """Send sig to every running Child; returns their names (for the log)."""
+    with _children_lock:
+        children = list(_children)
+    names = []
+    for p in children:
+        if p.poll() is None:
+            try:
+                p.send_signal(sig)
+                names.append(Path(str(p.args[0])).name)
+            except OSError:
+                pass
+    return names
+
+
+def running_children() -> list[str]:
+    with _children_lock:
+        return [Path(str(p.args[0])).name for p in _children if p.poll() is None]

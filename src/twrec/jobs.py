@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .config import Config, name_vars, read_channel_opts
-from .util import fsync_path, try_lock, unlock, write_json
+from .util import STOP, Child, fsync_path, run, try_lock, unlock, write_json
 
 log = logging.getLogger("twrec")
 
@@ -46,12 +46,18 @@ def _verify_queue(cfg: Config, update=None) -> dict:
 
 
 def watcher_pid(cfg: Config) -> int | None:
+    """The PID of the running `twrec run` (None if there is none; -1 if it is running but its PID is unknown).
+    It holds a lock on .twrec.lock, and writes its PID there."""
     fd = try_lock(cfg.lock_file)
     if fd is not None:
         unlock(fd)
         return None
     try:
-        return json.loads(cfg.state_file.read_text()).get("pid")
+        return int(cfg.lock_file.read_text().split()[0])
+    except (OSError, ValueError, IndexError):  # an older version writes it only to state.json
+        pass
+    try:
+        return json.loads(cfg.state_file.read_text()).get("pid") or -1
     except (OSError, ValueError):
         return -1
 
@@ -194,7 +200,7 @@ class Interrupted(Exception):
     """ffmpeg or ffprobe was told to stop, which says nothing about the recording."""
 
 
-MAX_INTERRUPTED = 3  # then it is treated as a failure, so that it cannot go on forever
+MAX_INTERRUPTED = 3  # then it is treated as a failure, so that it cannot go on forever (not counting twrec's own stops)
 
 
 def check_exit(tool: str, returncode: int, stderr: str = "") -> None:
@@ -229,7 +235,7 @@ def count_packets(path: Path) -> Counter:
     ffprobe treats a read error as the end of the file, so read it here and pipe it to ffprobe."""
     out = None
     try:
-        with open(path, "rb") as f, subprocess.Popen(
+        with open(path, "rb") as f, Child(
             [*PROBE, "pipe:0"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         ) as p:
             shutil.copyfileobj(f, p.stdin, 1 << 20)
@@ -247,7 +253,7 @@ def check_replacement(mp4: Path) -> None:
     """Raise OSError or ValueError unless the user's own mp4 can be opened and has video and audio. Whether
     it is complete is up to them. Not count_packets: most mp4s cannot be read from a pipe (no faststart)."""
     need_tools("ffprobe")
-    r = subprocess.run([*PROBE, str(mp4.resolve())], capture_output=True, text=True)
+    r = run([*PROBE, str(mp4.resolve())], capture_output=True, text=True)
     check_exit("ffprobe", r.returncode)
     probed = json.loads(r.stdout)
     if "mp4" not in probed["format"]["format_name"].split(","):
@@ -287,12 +293,12 @@ def check_audio_format(src: Path, packets: int) -> None:
     start. So after e.g. a change from 48 to 44.1 kHz, the mp4 plays at the wrong pitch, with gaps.
     ffmpeg does not mind, and the packets are all there. Only AAC can be checked; anything else fails.
     packets is the number of audio packets in src: a read error would look like the end of the file."""
-    r = subprocess.run(["ffprobe", "-v", "quiet", "-select_streams", "a", "-show_entries", "stream=index",
+    r = run(["ffprobe", "-v", "quiet", "-select_streams", "a", "-show_entries", "stream=index",
                         "-of", "json", "-i", str(src)], capture_output=True, text=True)
     check_exit("ffprobe", r.returncode)
     frames = 0
     for stream in json.loads(r.stdout)["streams"]:
-        with subprocess.Popen(  # this only extracts the audio frames, without decoding them
+        with Child(  # this only extracts the audio frames, without decoding them
             ["ffmpeg", "-nostdin", "-loglevel", "quiet", "-i", str(src), "-map", f"0:{stream['index']}",
              "-c", "copy", "-f", "adts", "pipe:1"], stdout=subprocess.PIPE,
         ) as p:
@@ -343,7 +349,7 @@ def remux(src: Path, lock: int | None = None) -> Path:
     need_tools("ffmpeg", "ffprobe")
     tmp = remux_tmp(src)
     try:
-        r = subprocess.run(
+        r = run(
             ["ffmpeg", "-nostdin", "-y", "-loglevel", "warning", "-i", str(src),  # warning: for NEW_STREAM_RE
              # -dn: an mp4 cannot store Twitch's timed_id3 data. ffmpeg writes it anyway, but leaves it out of
              # the mdat box's size, so the end of the video and audio is outside of that box
@@ -398,6 +404,11 @@ def remux_job(cfg: Config, path: Path, job: dict, src: Path, lock: int | None = 
         try:
             tmp = remux(src, lock)
         except Interrupted as e:
+            if STOP.is_set():  # twrec itself is stopping: that is no reason to give up on this remux
+                job["status"] = status
+                write_json(path, job)
+                log.info("mp4 remux of %s stopped; it is done on the next run", src.name)
+                return None
             job["interrupted"] = job.get("interrupted", 0) + 1
             if job["interrupted"] >= MAX_INTERRUPTED:
                 set_attention(path, job, f"{e} {MAX_INTERRUPTED} times")

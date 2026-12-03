@@ -32,6 +32,7 @@ from .jobs import (
     watcher_pid,
 )
 from .recorder import Twitch, Watcher
+from .stopping import describe_leftover, describe_stopping, leftover_processes, stop_leftovers, stop_watcher
 from .util import hms, human
 from .web import parse_listen, serve_web
 
@@ -220,12 +221,16 @@ def cmd_status(args) -> None:
             state = json.loads(cfg.state_file.read_text())
         except (OSError, ValueError):
             pass
-    if pid:
+    if pid and state.get("stopping"):
+        print(f"Watcher: stopping (pid {pid}): {describe_stopping(state['stopping'])}")
+    elif pid:
         ago = time.time() - state.get("last_check", time.time())
         print(f"Watcher: running (pid {pid}), last check {int(ago)}s ago, "
               f"IA upload: {'on' if state.get('upload_enabled') else 'off'}")
     else:
         print("Watcher: not running (start with `twrec run`)")
+    if left := leftover_processes(cfg):
+        print("\n".join(describe_leftover(p) for p in left) + "\n  Stop them with `twrec stop --leftovers`")
     print()
     opts = read_channel_opts(cfg.channels_file)
     chans = state.get("channels") or {c: {} for c in opts}
@@ -284,6 +289,14 @@ def cmd_status(args) -> None:
         print(f"  ‖ {j['file']}  (uploads off for {j.get('login')})")
 
 
+def cmd_stop(args) -> None:
+    cfg = Config(Path(args.config))
+    if args.leftovers:
+        stop_leftovers(cfg)
+    else:
+        stop_watcher(cfg, now=args.now)
+
+
 def cmd_upload(args) -> None:
     """Upload pending files without watching (pairs with `run --no-upload`)."""
     cfg = Config(Path(args.config))
@@ -317,6 +330,12 @@ def main() -> None:
     r.add_argument("--web", metavar="[HOST:]PORT", help="also serve the status page, e.g. 8787 (binds 127.0.0.1 by default)")
     r.set_defaults(fn=lambda a: Watcher(Config(Path(a.config)), not a.no_upload).run(a.web))
     sub.add_parser("status", help="show watcher/recording/upload status").set_defaults(fn=cmd_status)
+    st = sub.add_parser("stop", help="stop the running `twrec run` cleanly (like Ctrl+C or q in its terminal)")
+    how = st.add_mutually_exclusive_group()
+    how.add_argument("--now", action="store_true", help="do not wait for streamlink to clean up (like pressing Ctrl+C twice)")
+    how.add_argument("--leftovers", action="store_true",
+                     help="stop streamlink/ffmpeg processes left behind by an earlier twrec run (e.g. after kill -9)")
+    st.set_defaults(fn=cmd_stop)
     a = sub.add_parser("add", help="add channels")
     a.add_argument("channels", nargs="+")
     a.add_argument("--no-upload", action="store_true", help="record these channels without uploading")

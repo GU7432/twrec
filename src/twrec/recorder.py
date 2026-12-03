@@ -20,7 +20,8 @@ import requests
 from .config import Config, read_channel_opts
 from .ia import ia_ready, maybe_derive, maybe_verify, process_job
 from .jobs import finalize_job, job_identifier, list_jobs, lock_path, remux_only, reset_interrupted
-from .util import hms, human, parse_time, try_lock, unlock, write_json
+from .stopping import Keys, describe_leftover, leftover_processes
+from .util import STOP, Stopped, hms, human, parse_time, running_children, stop_children, try_lock, unlock, write_json
 from .web import parse_listen, serve_web
 
 log = logging.getLogger("twrec")
@@ -133,6 +134,7 @@ class Segment:
         self.file = folder / f"{stem}.ts"
         self.job_path = folder / f"{stem}.job.json"
         self.log = None
+        self.stopped = False
         self.lock = try_lock(lock_path(self.job_path))
         try:
             self._start(now, stream, token, duration, item)
@@ -193,7 +195,10 @@ class Segment:
         return self.proc.poll() is None
 
     def stop(self) -> None:
-        if self.running():
+        """Ask streamlink to finish: one SIGINT, so that it can close its file and clean up. A second
+        one would make it skip that, so only stopping now (Watcher._shutdown) sends another."""
+        if self.running() and not self.stopped:
+            self.stopped = True
             self.proc.send_signal(signal.SIGINT)
 
     def finish(self) -> bool:
@@ -351,6 +356,40 @@ class Watcher:
         self.last_check = 0.0
         self.state_error = False
         self.lock = threading.Lock()
+        self.stops = 0                  # stop requests so far: Ctrl+C, SIGTERM, SIGHUP, q, `twrec stop`
+        self.now_ev = threading.Event()  # the second one: stop now
+        self.activity: str | None = None  # the file the worker is busy with
+        self.worker_thread: threading.Thread | None = None
+        self.keys: Keys | None = None
+
+    def request_stop(self, *_) -> None:
+        """The first request stops cleanly, the second stops now (streamlink no longer gets to clean up),
+        the third exits at once. Also a signal handler: nothing here may log (it could deadlock)."""
+        self.stops += 1
+        if self.stops == 1:
+            self.stop_ev.set()
+        elif self.stops == 2:
+            self.now_ev.set()
+        else:
+            self._exit_at_once()
+        self.wake_ev.set()
+
+    def _exit_at_once(self) -> None:
+        """Third stop request: kill every child and exit. The recordings stay on disk; the next run
+        finalizes them (as after kill -9, but without leaving streamlink behind)."""
+        for seg in self._segments():
+            if seg.running():
+                seg.proc.kill()
+        stop_children(signal.SIGKILL)
+        if self.keys:
+            self.keys.restore()
+        os.write(2, b"\nStopped at once; recordings are kept and finished on the next run\n")
+        os._exit(130)
+
+    def _segments(self) -> list[Segment]:
+        with self.lock:
+            recs = list(self.recs.values())
+        return [seg for r in recs for seg in list(r.active)]
 
     def _rec_done(self, rec: Session) -> None:
         with self.lock:
@@ -393,6 +432,15 @@ class Watcher:
 
     def worker(self) -> None:
         """Remuxes finished recordings and, where uploads are on, uploads them."""
+        try:
+            self._work()
+        except Stopped:
+            pass  # twrec is stopping: what was given up is done again on the next run
+        finally:
+            self.activity = None
+            self.upload_state = None
+
+    def _work(self) -> None:
         def on_start(job, size):  # not any earlier: finalizing and remuxing change the file name
             self.upload_state = {"file": job["file"], "sent": 0, "total": size,
                                  "identifier": job["identifier"]}
@@ -414,6 +462,7 @@ class Watcher:
                     break
                 if job.get("status") == "recording" and job.get("login") in self.recs:
                     continue
+                self.activity = job.get("file") or path.name
                 if not (self.upload and upload_opts.get(job.get("login"), True)):
                     # uploads off (for this channel or this run): only remux and keep the file locally;
                     # it uploads once uploads are re-enabled
@@ -422,28 +471,35 @@ class Watcher:
                             reset_interrupted(path)
                         if self.cfg.remux_mp4:
                             did |= remux_only(self.cfg, path)
+                    except Stopped:
+                        raise
                     except Exception:
                         log.exception("Error while processing job %s", path.name)
                     continue
                 try:
                     did |= process_job(self.cfg, path, progress, on_start=on_start)
+                except Stopped:
+                    raise
                 except Exception:
                     log.exception("Error while processing job %s", path.name)
                 finally:
                     self.upload_state = None
-            if self.upload:
+            self.activity = None
+            if self.upload and not self.stop_ev.is_set():
                 try:
                     maybe_derive(self.cfg)
                 except Exception:
                     log.exception("Error while checking the derive queue")
                 try:
                     maybe_verify(self.cfg)
+                except Stopped:
+                    raise
                 except Exception:
                     log.exception("Error while checking the verify queue")
             if not did:
                 self.stop_ev.wait(20)
 
-    def write_state(self) -> None:
+    def write_state(self, stopping: dict | None = None) -> None:
         with self.lock:
             recs = dict(self.recs)
         chans = {}
@@ -467,6 +523,7 @@ class Watcher:
         write_json(self.cfg.state_file, {
             "pid": os.getpid(), "updated": time.time(), "last_check": self.last_check,
             "upload_enabled": self.upload, "channels": chans, "upload": self.upload_state,
+            **({"stopping": stopping} if stopping else {}),
         }, sync=False)  # only for `twrec status`, and written every few seconds
 
     def _tick(self) -> None:
@@ -491,7 +548,9 @@ class Watcher:
         cfg.output_dir.mkdir(parents=True, exist_ok=True)
         lock = try_lock(cfg.lock_file)
         if lock is None:
-            sys.exit("Another `twrec run` is already running (see `twrec status`)")
+            sys.exit("Another `twrec run` is already running (see `twrec status`, or stop it with `twrec stop`)")
+        os.ftruncate(lock, 0)
+        os.write(lock, f"{os.getpid()}\n".encode())  # for `twrec stop` and `twrec status`
         if web:
             host, port = parse_listen(web)
             threading.Thread(target=serve_web, args=(cfg, host, port), daemon=True,
@@ -499,30 +558,101 @@ class Watcher:
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):  # SIGHUP: the terminal was closed
             if sig == signal.SIGHUP and signal.getsignal(sig) == signal.SIG_IGN:
                 continue  # started with nohup: keep running
-            signal.signal(sig, lambda *_: (self.stop_ev.set(), self.wake_ev.set()))
+            signal.signal(sig, self.request_stop)
         seg = (f"segments every {hms(cfg.segment)}, {cfg.overlap}s overlap" if cfg.segment
                else "no segmenting")
         log.info("Watching %d channels (checking every %ds, %s), IA upload: %s",
                  len(cfg.channels()), cfg.check_interval, seg, "on" if self.upload else "off")
+        for p in leftover_processes(cfg):
+            log.warning("%s; twrec leaves that file alone until it is done. Stop it with `twrec stop --leftovers`",
+                        describe_leftover(p).strip())
         if cfg.remux_mp4:
             for tool in ("ffmpeg", "ffprobe"):
                 if not shutil.which(tool):
                     log.warning("%s not found: recordings will need attention instead of being uploaded "
                                 "(install it, or set remux_mp4 = false)", tool)
         if self.upload or cfg.remux_mp4:
-            threading.Thread(target=self.worker, daemon=True, name="worker").start()
+            self.worker_thread = threading.Thread(target=self.worker, daemon=True, name="worker")
+            self.worker_thread.start()
+        self.keys = Keys(self.request_stop)
+        if self.keys.start():
+            log.info("Press q to stop (or Ctrl+C)")
         try:
             while not self.stop_ev.is_set():
                 self._tick()
                 self.wake_ev.wait(5)  # wake immediately when a recording ends or a stop signal arrives
         finally:
-            log.info("Stopping, waiting for recordings to finish...")
-            with self.lock:
-                recs = list(self.recs.values())
-            for r in recs:
-                r.stop()
-            for r in recs:
-                r.join(timeout=60)
-            cfg.state_file.unlink(missing_ok=True)
-            unlock(lock)
-            log.info("Stopped. Files not yet uploaded will be uploaded on the next run.")
+            try:
+                self._shutdown()
+            finally:
+                cfg.state_file.unlink(missing_ok=True)
+                self.keys.restore()
+                unlock(lock)
+
+    def _waiting(self, recs: list[Session]) -> list[str]:
+        """What stopping still waits for, for the log, `twrec stop` and the status page."""
+        out = [f"recording {r.login}" for r in recs if r.is_alive()]
+        if self.worker_thread and self.worker_thread.is_alive():
+            if self.upload_state:
+                out.append(f"upload of {self.upload_state['file']}")
+            elif self.activity:
+                out.append(f"processing {self.activity}")
+            else:
+                out.append("upload worker")
+        out += [f"{name} (child)" for name in running_children() if not self.activity]
+        return out
+
+    def _shutdown(self) -> None:
+        """Stop cleanly, in a bounded time, and leave no streamlink, ffmpeg or ffprobe behind:
+        1. Every streamlink gets SIGINT at once. It closes its output file right away, then cleans up
+           (which can take it a minute or two). Uploads and hashing are given up, ffmpeg/ffprobe get SIGTERM.
+        2. After stop_timeout, or on a second stop request: SIGINT again, which makes streamlink skip the
+           cleanup, and SIGKILL for ffmpeg/ffprobe.
+        3. 5 s later: SIGKILL for whatever is left.
+        What was recorded is finalized as usual. Uploads and remuxes start again on the next run, and
+        do not count as failures. A third stop request exits at once (see request_stop)."""
+        cfg = self.cfg
+        STOP.set()
+        with self.lock:
+            recs = list(self.recs.values())
+        hint = " (press q or Ctrl+C again to stop now)" if self.keys and self.keys.saved else \
+            " (stop again to stop now)"
+        log.info("Stopping%s...", hint)
+        for r in recs:
+            r.stop()
+        stop_children()
+        start = last_log = time.time()
+        phase, phase_at = "clean", start
+        waiting = self._waiting(recs)
+        while waiting:
+            now = time.time()
+            if phase == "clean" and (self.now_ev.is_set() or now - start >= cfg.stop_timeout):
+                phase, phase_at = "now", now
+                log.warning("Stopping now (%s): %s", "asked to" if self.now_ev.is_set() else
+                            f"still busy after {cfg.stop_timeout} s", ", ".join(waiting))
+                for seg in (seg for r in recs for seg in list(r.active)):
+                    if seg.running():
+                        seg.proc.send_signal(signal.SIGINT)  # a second SIGINT: streamlink skips its cleanup
+                stop_children(signal.SIGKILL)
+            elif phase == "now" and now - phase_at >= 5:
+                phase, phase_at = "kill", now
+                killed = [r.login for r in recs for seg in list(r.active) if seg.running()]
+                for seg in (seg for r in recs for seg in list(r.active)):
+                    if seg.running():
+                        seg.proc.kill()
+                if killed:
+                    log.warning("Killed streamlink of %s; what it recorded is kept", ", ".join(killed))
+            elif phase == "kill" and now - phase_at >= 10:
+                log.error("Not waiting any longer for: %s", ", ".join(waiting))  # e.g. an upload stuck in a request
+                break
+            elif now - last_log >= 5:
+                log.info("Waiting for %s (%d s)", ", ".join(waiting), now - start)
+                last_log = now
+            try:
+                self.write_state({"since": start, "waiting": waiting, "phase": phase})
+            except Exception:
+                pass
+            self.wake_ev.wait(0.5)
+            self.wake_ev.clear()
+            waiting = self._waiting(recs)
+        log.info("Stopped in %d s. Files not yet uploaded will be uploaded on the next run.", time.time() - start)

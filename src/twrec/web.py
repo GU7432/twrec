@@ -94,6 +94,7 @@ def web_snapshot(cfg: Config) -> dict:
         "now": now, "running": bool(pid), "pid": pid,
         "last_check_ago": now - state["last_check"] if state.get("last_check") else None,
         "upload_enabled": state.get("upload_enabled"), "channels": chans,
+        "stopping": state.get("stopping") if pid else None,
         "upload": up, "net": net_bytes(), "disk": disk,
         "queue": [{"file": j.get("file"), "status": j.get("status"),
                    "identifier": j.get("identifier"), "attempts": j.get("attempts", 0),

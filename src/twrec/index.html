@@ -81,7 +81,8 @@ async function tick(){
  recs.forEach(c=>{const r=rate("w:"+c.login,c.bytes,now);c.rate=r;if(r!=null){wsum+=r;wany=true}});
  const rx=s.net?rate("rx",s.net[0],now,10,2):null,tx=s.net?rate("tx",s.net[1],now,10,2):null;
  let ur=null;if(s.upload&&s.upload.total){ur=rate("u:"+s.upload.file,s.upload.sent,now,10,2)}
- $("run").innerHTML=s.running?`<span class="dot on"></span>Watching · IA upload ${s.upload_enabled?"on":"off"}`:`<span class="dot"></span>Watcher not running`;
+ $("run").innerHTML=s.stopping?`<span class="dot" style="background:var(--warn)"></span>Stopping · waiting for ${esc((s.stopping.waiting||[]).join(", ")||"twrec to exit")} (${Math.round(now-s.stopping.since)} s)`
+  :s.running?`<span class="dot on"></span>Watching · IA upload ${s.upload_enabled?"on":"off"}`:`<span class="dot"></span>Watcher not running`;
  $("upd").textContent=s.running&&s.last_check_ago!=null?`Last check ${Math.round(s.last_check_ago)}s ago`:"";
  $("t-rec").textContent=`${recs.length} / ${s.channels.length}`;
  $("t-write").textContent=recs.length?(wany?B(wsum)+"/s":"…"):"–";

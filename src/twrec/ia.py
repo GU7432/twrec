@@ -15,7 +15,8 @@ import requests
 
 from .config import Config
 from .jobs import _derive_queue, _verify_queue, job_identifier, list_jobs, lock_path, prepare_job
-from .util import human, try_lock, unlock, write_json
+from . import util
+from .util import Stopped, check_stop, human, try_lock, unlock, write_json
 
 log = logging.getLogger("twrec")
 
@@ -40,6 +41,7 @@ class _Reader:
         return self.size
 
     def read(self, n=-1):
+        check_stop()  # twrec is stopping: give up the upload (it is done again on the next run)
         chunk = self.f.read(n if n and n > 0 else 1 << 20)
         self.sent += len(chunk)
         self.progress(self.sent, self.size)
@@ -72,6 +74,7 @@ def file_md5(path: Path) -> str:
     h = hashlib.md5()
     with open(path, "rb") as f:
         while chunk := f.read(8 << 20):
+            check_stop()
             h.update(chunk)
     return h.hexdigest()
 
@@ -102,7 +105,7 @@ def ia_upload(cfg: Config, identifier: str, media: Path, meta: dict, progress, m
             break
         wait = 30 * attempt
         log.warning("Upload of %s failed (%s), retrying in %ds", media.name, last, wait)
-        time.sleep(wait)
+        util.pause(wait)
     raise RuntimeError(last)
 
 
@@ -265,6 +268,7 @@ def process_job(cfg: Config, path: Path, progress, retry: bool = False, on_start
         if job.get("md5_of") != [media.name, st.st_size, st.st_mtime_ns]:
             job["md5"] = file_md5(media)
             job["md5_of"] = [media.name, st.st_size, st.st_mtime_ns]
+        before = job["status"]
         job["status"] = "uploading"
         write_json(path, job)
         if on_start:
@@ -277,6 +281,11 @@ def process_job(cfg: Config, path: Path, progress, retry: bool = False, on_start
                 log.info("Uploading %s -> https://archive.org/details/%s (%s, MD5 %s)",
                          media.name, job["identifier"], human(st.st_size), job["md5"])
                 ia_upload(cfg, job["identifier"], media, job["metadata"], progress, job["md5"], name)
+        except Stopped:  # twrec is stopping: not a failure, and it is uploaded again on the next run
+            job["status"] = before
+            write_json(path, job)
+            log.info("Upload of %s stopped; it starts again on the next run", media.name)
+            raise
         except Exception as e:
             job["attempts"] = job.get("attempts", 0) + 1
             delay = min(6 * 3600, 300 * 2 ** (job["attempts"] - 1))
