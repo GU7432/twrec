@@ -28,6 +28,7 @@ reconnect_window = "30m"     # a recording starting within this long after the c
                              # same item and keeps its {date} (disconnects / restarts past midnight); 0 = off
 remux_mp4 = true             # losslessly remux finished recordings to mp4 with ffmpeg, uploaded or not (requires ffmpeg and ffprobe; if it fails, the .ts is kept and not uploaded, see `twrec resolve`)
 streamlink_args = []         # extra streamlink arguments
+stop_timeout = 30            # on Ctrl+C / q / `twrec stop`: how long streamlink may take to finish cleanly (seconds)
 
 [twitch]
 auth_token = ""              # optional: auth-token cookie from your browser (sub/Turbo accounts skip ads)
@@ -98,6 +99,7 @@ class Config:
             sys.exit(f"Unknown timezone: {tz!r} (use an IANA name such as Asia/Taipei)")
         self.remux_mp4 = bool(d.get("remux_mp4", True))
         self.streamlink_args = list(d.get("streamlink_args", []))
+        self.stop_timeout = max(0, int(d.get("stop_timeout", 30)))
         self.auth_token = tw.get("auth_token", "") or None
         self.ia_enabled = bool(ia.get("enabled", True))
         self.ia_access = ia.get("access_key") or os.environ.get("IA_ACCESS_KEY", "")

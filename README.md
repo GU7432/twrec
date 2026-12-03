@@ -16,13 +16,14 @@ uv sync                       # create .venv in this directory
 uv run twrec init             # generate config.toml and channels.txt
 $EDITOR config.toml           # fill in IA keys: https://archive.org/account/s3.php
 uv run twrec add somechannel https://www.twitch.tv/other
-uv run twrec run              # monitor in the foreground; Ctrl+C stops (waits for streamlink to finish)
+uv run twrec run              # monitor in the foreground; q or Ctrl+C stops it, see [Stopping](#stopping)
 ```
 
 In another terminal:
 
 ```sh
 uv run twrec status           # channels / recording / upload progress / failed queue
+uv run twrec stop             # stop the running `twrec run` cleanly, see below
 uv run twrec ls | add | rm    # manage channels; a running `run` picks changes up on its next check
 uv run twrec check [channel…] # one-off live check
 uv run twrec upload [--retry] # only process the upload queue (pairs with run --no-upload)
@@ -153,6 +154,35 @@ uv run twrec resolve somechannel-2026-11-28 --upload-ts        # upload the .ts 
 - Files whose remux failed in an older version and that are not uploaded yet need attention too
 - With `remux_mp4 = false`, the `.ts` is uploaded as before. Files that already need attention still have to be resolved
 
+## Stopping
+
+Press **q** (like ffmpeg) or **Ctrl+C** in the terminal of `twrec run`. From another shell, `twrec stop` does the same (`-c` points it at the same config, as with every command); so do `kill` (SIGTERM) and closing the terminal (SIGHUP, unless started with `nohup`).
+
+```sh
+uv run twrec stop              # stop cleanly and follow it until it is gone
+uv run twrec stop --now        # do not wait for streamlink to clean up (like pressing q / Ctrl+C twice)
+uv run twrec stop --leftovers  # stop streamlink/ffmpeg left behind by an earlier twrec run (e.g. after kill -9)
+```
+
+What happens:
+
+1. Every recording is told to stop at once (one SIGINT to each streamlink). streamlink closes its file right away, then cleans up, which can take it a minute or two. twrec waits up to `stop_timeout` (default 30 s) for all of them together, and says every 5 s what it is waiting for (so do `twrec stop` and the status page)
+2. After `stop_timeout`, or when asked a **second time**: streamlink gets a second SIGINT, which makes it skip its cleanup; 5 s later, whatever is left is killed. Nothing recorded is lost either way: the file was closed in step 1
+3. A **third** time exits at once (still without leaving streamlink behind). The recordings are kept and finished by the next run
+
+Every recording is then finished as usual (renamed, numbered) and uploaded by the next run. An upload in progress is given up and starts again on the next run (IA cannot resume an upload; it does not count as a failed attempt); a remux in progress is done again too, without counting towards [needing attention](#when-a-remux-fails). Afterwards no streamlink, ffmpeg or ffprobe of twrec is left running.
+
+Only `kill -9` (or a crash) can leave streamlink running: it then keeps recording, and twrec does not touch that file until it is done. `twrec status` and the next `twrec run` list such processes; `twrec stop --leftovers` stops them the same way.
+
+With systemd, let twrec do this itself:
+
+```ini
+[Service]
+ExecStart=/usr/bin/uv run --project /path/to/twrec twrec -c /path/to/config.toml run
+KillMode=mixed        # SIGTERM goes to twrec only; it stops streamlink and ffmpeg itself
+TimeoutStopSec=90     # more than stop_timeout + 15 s; only then does systemd kill everything
+```
+
 ## Status page
 
 ```sh
@@ -211,6 +241,6 @@ ia upload <streamer>-<YYYY-MM-DD> <file.mp4> \
 
 ## Notes
 
-- When stopped with Ctrl+C, SIGTERM or by closing the terminal (SIGHUP), twrec waits for recordings to finish; started with `nohup`, it ignores SIGHUP. If twrec is killed (e.g. `kill -9`), streamlink may keep recording; until it ends, twrec does not process or delete that file, and picks it up afterwards
+- How twrec stops, and what happens to recordings and uploads: see [Stopping](#stopping)
 - Item names like `<streamer>-<date>` live in a namespace shared across all of IA. If someone else already owns an item with that name, the upload fails with 403; add a prefix to the `identifier` template
 - Before uploading other people's streams, check copyright and IA's terms of use

@@ -59,7 +59,7 @@ def ffmpeg(monkeypatch):
         return Counter(video=path.stat().st_size)
 
     monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(twrec.jobs, "run", run)
     monkeypatch.setattr(twrec.jobs, "count_packets", count_packets)
     monkeypatch.setattr(twrec.jobs, "check_audio_format", lambda src, packets: None)
     return state
@@ -820,18 +820,19 @@ def test_check_replacement(tmp_path):
 def test_stopped_ffprobe_is_an_interruption(tmp_path, monkeypatch):
     src = tmp_path / "a.ts"
     src.write_bytes(make_ts(src, seconds=1) * 20)
-    real, real_popen, procs = shutil.copyfileobj, subprocess.Popen, []
+    real, procs = shutil.copyfileobj, []
 
-    def popen(*args, **kwargs):
-        procs.append(real_popen(*args, **kwargs))
-        return procs[-1]
+    class Child(twrec.util.Child):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            procs.append(self)
 
     def copyfileobj(f, pipe, size):
         procs[-1].send_signal(signal.SIGINT)
         procs[-1].wait()
         real(f, pipe, size)
 
-    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(twrec.jobs, "Child", Child)
     monkeypatch.setattr(shutil, "copyfileobj", copyfileobj)
     with pytest.raises(twrec.jobs.Interrupted):
         twrec.jobs.count_packets(src)
