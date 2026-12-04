@@ -3,157 +3,480 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>twrec</title>
 <style>
-:root{--bg:#f6f6f4;--card:#fff;--fg:#1d1d1b;--mut:#6b6b66;--line:#e4e3de;--rec:#d63a2f;--ok:#2f8a4f;--warn:#b7791f;--acc:#5b4bd6}
-@media(prefers-color-scheme:dark){:root{--bg:#141413;--card:#1e1e1c;--fg:#ecebe6;--mut:#9a9992;--line:#2e2e2b;--rec:#ff6b5e;--ok:#5cc184;--warn:#e0a84a;--acc:#9d90ff}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,"Noto Sans TC",sans-serif}
-main{max-width:1100px;margin:0 auto;padding:20px 16px 48px}
-header{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:16px}
-h1{font-size:20px;margin:0}h2{font-size:13px;font-weight:600;color:var(--mut);text-transform:uppercase;letter-spacing:.06em;margin:26px 0 8px}
-.mut{color:var(--mut)}.num{font-variant-numeric:tabular-nums}
-.pill{display:inline-flex;align-items:center;gap:6px;padding:2px 10px;border-radius:99px;border:1px solid var(--line);font-size:12px}
-.dot{width:8px;height:8px;border-radius:50%;background:var(--mut)}.dot.on{background:var(--ok)}.dot.rec{background:var(--rec);animation:p 1.6s infinite}
-@keyframes p{50%{opacity:.35}}
-.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}
-.tile{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
-.tile .k{font-size:12px;color:var(--mut)}.tile .v{font-size:22px;font-weight:600;margin-top:2px}
-.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:10px}
-.card{background:var(--card);border:1px solid var(--line);border-left:3px solid var(--rec);border-radius:10px;padding:12px 14px}
-.card .top{display:flex;justify-content:space-between;gap:8px}.card .name{font-weight:600;font-size:16px}
-.card .title{margin:4px 0 10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.kv{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}.kv .k{font-size:11px;color:var(--mut)}.kv .v{font-weight:600}
-table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden}
-th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}
-th{font-size:12px;color:var(--mut);font-weight:500}tr:last-child td{border-bottom:0}
-td.r,th.r{text-align:right}.ell{max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.bar{height:6px;background:var(--line);border-radius:3px;overflow:hidden;margin-top:8px}.bar i{display:block;height:100%;background:var(--acc)}
-.chips{display:flex;flex-wrap:wrap;gap:6px}
-.tag{font-size:12px;padding:1px 8px;border-radius:99px;border:1px solid var(--line)}
-.tag.ok{color:var(--ok)}.tag.bad{color:var(--rec)}.tag.wait{color:var(--warn)}
-.empty{padding:14px;color:var(--mut);background:var(--card);border:1px dashed var(--line);border-radius:10px}
+:root{
+  color-scheme:light dark;
+  --bg:#f4f4f1;
+  --bg-accent:radial-gradient(900px 420px at 12% -8%,rgba(91,75,214,.09),transparent 65%),radial-gradient(700px 380px at 92% 0%,rgba(214,58,47,.06),transparent 60%);
+  --card:#ffffff;
+  --surface-2:#f8f8f5;
+  --surface-hover:#f2f1ec;
+  --header-bg:rgba(244,244,241,.82);
+  --fg:#191918;
+  --mut:#656560;
+  --line:#e5e4de;
+  --line-strong:#d3d1c9;
+  --rec:#d63a2f;
+  --ok:#1f8849;
+  --warn:#b46d12;
+  --acc:#5b4bd6;
+  --shadow-sm:0 1px 2px rgba(20,20,18,.04),0 1px 1px rgba(20,20,18,.03);
+  --radius-sm:8px;
+  --radius-md:12px;
+  accent-color:var(--acc);
+}
+@media(prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){
+    --bg:#111110;
+    --bg-accent:radial-gradient(900px 420px at 12% -8%,rgba(147,130,255,.12),transparent 65%),radial-gradient(700px 380px at 92% 0%,rgba(255,107,94,.08),transparent 60%);
+    --card:#191918;
+    --surface-2:#20201e;
+    --surface-hover:#252522;
+    --header-bg:rgba(17,17,16,.8);
+    --fg:#efefea;
+    --mut:#9b9a92;
+    --line:#2b2b28;
+    --line-strong:#3c3c37;
+    --rec:#ff6b5e;
+    --ok:#4ec882;
+    --warn:#e5ad4d;
+    --acc:#9182ff;
+    --shadow-sm:0 1px 2px rgba(0,0,0,.28);
+  }
+}
+:root[data-theme="dark"]{
+  color-scheme:dark;
+  --bg:#111110;
+  --bg-accent:radial-gradient(900px 420px at 12% -8%,rgba(147,130,255,.12),transparent 65%),radial-gradient(700px 380px at 92% 0%,rgba(255,107,94,.08),transparent 60%);
+  --card:#191918;
+  --surface-2:#20201e;
+  --surface-hover:#252522;
+  --header-bg:rgba(17,17,16,.8);
+  --fg:#efefea;
+  --mut:#9b9a92;
+  --line:#2b2b28;
+  --line-strong:#3c3c37;
+  --rec:#ff6b5e;
+  --ok:#4ec882;
+  --warn:#e5ad4d;
+  --acc:#9182ff;
+  --shadow-sm:0 1px 2px rgba(0,0,0,.28);
+}
+:root[data-theme="light"]{color-scheme:light}
+
+*{box-sizing:border-box}
+html,body{min-height:100%}
+body{
+  margin:0;
+  background:var(--bg);
+  background-image:var(--bg-accent);
+  background-attachment:fixed;
+  color:var(--fg);
+  font:14px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans TC",sans-serif;
+  -webkit-font-smoothing:antialiased;
+  text-rendering:optimizeLegibility;
+}
+main{max-width:1140px;margin:0 auto;padding:0 20px 64px}
+
+.topbar{
+  position:sticky;top:0;z-index:20;
+  margin:0 -20px 20px;padding:12px 20px;
+  background:var(--header-bg);
+  backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  border-bottom:1px solid var(--line);
+}
+header{display:flex;align-items:center;gap:10px;flex-wrap:wrap;max-width:1100px;margin:0 auto}
+.brand{display:inline-flex;align-items:center;gap:9px;margin-right:4px}
+.brand-mark{
+  width:28px;height:28px;border-radius:8px;
+  background:linear-gradient(135deg,var(--acc),color-mix(in srgb,var(--acc) 68%,#e11d48));
+  display:grid;place-items:center;color:#fff;
+  box-shadow:0 2px 8px color-mix(in srgb,var(--acc) 35%,transparent);
+  flex-shrink:0;
+}
+h1{font-size:18px;font-weight:700;letter-spacing:-.02em;margin:0}
+h2{
+  display:flex;align-items:baseline;flex-wrap:wrap;gap:8px;
+  font-size:12px;font-weight:700;color:var(--mut);
+  text-transform:uppercase;letter-spacing:.08em;
+  margin:30px 0 10px;
+}
+.mut{color:var(--mut)}.num{font-variant-numeric:tabular-nums}.grow{flex:1}.sm-t{font-size:12px}
 a{color:var(--acc);text-decoration:none}
+a:hover{text-decoration:underline}
+
+.pill{
+  display:inline-flex;align-items:center;gap:7px;
+  padding:4px 11px;border-radius:999px;
+  background:var(--card);border:1px solid var(--line);
+  font-size:12px;font-weight:500;line-height:1.3;
+  box-shadow:var(--shadow-sm);
+}
+.pill.warn{
+  border-color:color-mix(in srgb,var(--warn) 38%,var(--line));
+  background:color-mix(in srgb,var(--warn) 10%,var(--card));
+}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--mut);flex-shrink:0}
+.dot.on{background:var(--ok);box-shadow:0 0 0 3px color-mix(in srgb,var(--ok) 20%,transparent)}
+.dot.rec{background:var(--rec);box-shadow:0 0 0 3px color-mix(in srgb,var(--rec) 24%,transparent);animation:pulse 1.7s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.4;transform:scale(.88)}}
+
+.icon-btn{
+  display:inline-flex;align-items:center;justify-content:center;
+  width:30px;height:30px;border-radius:8px;
+  background:var(--card);border:1px solid var(--line);color:var(--mut);
+  cursor:pointer;transition:background .15s,color .15s,border-color .15s;
+}
+.icon-btn:hover{background:var(--surface-hover);color:var(--fg);border-color:var(--line-strong)}
+.icon-btn:focus-visible,.filters select:focus-visible,.filters input:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:12px}
+.tile{
+  background:var(--card);border:1px solid var(--line);border-radius:var(--radius-md);
+  padding:14px 16px;box-shadow:var(--shadow-sm);
+  transition:border-color .16s ease;
+}
+.tile:hover{border-color:var(--line-strong)}
+.tile.accent-rec{
+  border-color:color-mix(in srgb,var(--rec) 32%,var(--line));
+  background:linear-gradient(180deg,color-mix(in srgb,var(--rec) 4%,var(--card)),var(--card));
+}
+.tile .k{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:12px;font-weight:500;color:var(--mut)}
+.tile .k svg{width:15px;height:15px;opacity:.7;flex-shrink:0}
+.tile .v{font-size:23px;font-weight:700;letter-spacing:-.025em;margin-top:6px;line-height:1.2}
+.mini-bar{height:4px;background:var(--line);border-radius:999px;overflow:hidden;margin-top:8px}
+.mini-bar i{display:block;height:100%;border-radius:999px;background:var(--ok);transition:width .3s ease}
+.mini-bar.warn i{background:var(--warn)}
+.mini-bar.bad i{background:var(--rec)}
+
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(350px,1fr));gap:12px}
+.card{
+  position:relative;overflow:hidden;
+  background:var(--card);
+  border:1px solid color-mix(in srgb,var(--rec) 28%,var(--line));
+  border-radius:var(--radius-md);padding:16px;box-shadow:var(--shadow-sm);
+}
+.card:before{
+  content:"";position:absolute;inset:0 auto 0 0;width:4px;
+  background:linear-gradient(180deg,var(--rec),color-mix(in srgb,var(--rec) 55%,#f97316));
+}
+.card:after{
+  content:"";position:absolute;inset:0;pointer-events:none;
+  background:radial-gradient(320px 120px at 0% 0%,color-mix(in srgb,var(--rec) 8%,transparent),transparent 70%);
+}
+.card>*{position:relative;z-index:1}
+.card .top{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.card .name{display:inline-flex;align-items:center;gap:8px;font-weight:700;font-size:16px;letter-spacing:-.015em}
+.rec-badge{
+  display:inline-flex;align-items:center;gap:5px;
+  font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;
+  color:var(--rec);background:color-mix(in srgb,var(--rec) 12%,var(--card));
+  border:1px solid color-mix(in srgb,var(--rec) 30%,transparent);
+  padding:2px 7px;border-radius:999px;
+}
+.game-pill{
+  font-size:12px;color:var(--mut);background:var(--surface-2);
+  border:1px solid var(--line);padding:2px 9px;border-radius:999px;white-space:nowrap;
+}
+.card .title{margin:8px 0 12px;font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.kv{
+  display:grid;grid-template-columns:repeat(3,1fr);gap:10px 12px;
+  background:var(--surface-2);border:1px solid var(--line);border-radius:10px;padding:10px 12px;
+}
+.kv .k{font-size:11px;color:var(--mut)}.kv .v{font-weight:650;font-size:13.5px;margin-top:1px}
+
+.table-wrap{
+  background:var(--card);border:1px solid var(--line);border-radius:var(--radius-md);
+  box-shadow:var(--shadow-sm);overflow-x:auto;-webkit-overflow-scrolling:touch;
+}
+.scroll{max-height:520px;overflow:auto}
+table{width:100%;border-collapse:collapse;background:transparent}
+th,td{text-align:left;padding:10px 11px;border-bottom:1px solid var(--line);vertical-align:middle}
+th{
+  font-size:11.5px;color:var(--mut);font-weight:600;text-transform:uppercase;letter-spacing:.04em;
+  background:var(--surface-2);white-space:nowrap;
+}
+tbody tr:last-child td{border-bottom:0}
+tbody tr:not(.grp):hover td{background:var(--surface-hover)}
+td.r,th.r{text-align:right}
+td.num,td.r{white-space:nowrap}
+.ell{max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+tr.grp td{
+  background:var(--surface-2);font-weight:650;font-size:13px;padding:8px 14px;
+  border-top:1px solid var(--line);
+}
+tr.grp:first-child td{border-top:0}
+tr.grp .mut{font-weight:400;margin-left:6px;font-size:12px}
+
+.up-card{margin-bottom:12px}
+.up-head{display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap}
+.up-file{font-weight:600;display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
+.bar{height:8px;background:var(--surface-2);border:1px solid var(--line);border-radius:999px;overflow:hidden;margin-top:10px}
+.bar i{
+  display:block;height:100%;border-radius:999px;
+  background:linear-gradient(90deg,var(--acc),color-mix(in srgb,var(--acc) 70%,#38bdf8));
+  position:relative;overflow:hidden;transition:width .35s ease;
+}
+.bar i:after{
+  content:"";position:absolute;inset:0;
+  background:linear-gradient(90deg,transparent,rgba(255,255,255,.32),transparent);
+  animation:shimmer 2.1s infinite;
+}
+@keyframes shimmer{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
+
+.chips{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .chip{display:inline-flex;align-items:center;gap:6px}
-.filters{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:8px}
-.filters select,.filters input{font:inherit;font-size:13px;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:3px 6px;color-scheme:light dark}
-.scroll{max-height:480px;overflow:auto}
-tr.grp td{background:var(--bg);font-weight:600}tr.grp .mut{font-weight:400}
+.tag{
+  display:inline-flex;align-items:center;gap:5px;
+  font-size:11.5px;font-weight:550;line-height:1.35;
+  padding:2px 9px;border-radius:999px;white-space:nowrap;
+  border:1px solid var(--line);background:var(--surface-2);color:var(--mut);
+}
+.tag.ok{color:var(--ok);background:color-mix(in srgb,var(--ok) 11%,var(--card));border-color:color-mix(in srgb,var(--ok) 28%,transparent)}
+.tag.bad{color:var(--rec);background:color-mix(in srgb,var(--rec) 11%,var(--card));border-color:color-mix(in srgb,var(--rec) 28%,transparent)}
+.tag.wait{color:var(--warn);background:color-mix(in srgb,var(--warn) 12%,var(--card));border-color:color-mix(in srgb,var(--warn) 30%,transparent)}
+a.tag:hover{text-decoration:none;filter:brightness(1.06)}
+.err-line{font-size:12px;margin-top:4px}
+
+.empty{
+  padding:18px 16px;color:var(--mut);text-align:center;
+  background:var(--card);border:1px dashed var(--line-strong);border-radius:var(--radius-md);
+}
+.other-wrap{
+  background:var(--card);border:1px solid var(--line);border-radius:var(--radius-md);
+  padding:12px 14px;box-shadow:var(--shadow-sm);
+}
+.filters{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:10px}
+.filters label{display:inline-flex;align-items:center;gap:6px;font-size:13px}
+.filters select,.filters input{
+  font:inherit;font-size:13px;color:var(--fg);
+  background:var(--card);border:1px solid var(--line-strong);
+  border-radius:var(--radius-sm);padding:5px 9px;color-scheme:light dark;
+  box-shadow:var(--shadow-sm);
+}
+
+@media(max-width:720px){
+  main{padding:0 12px 48px}
+  .topbar{margin:0 -12px 16px;padding:10px 12px}
+  .tiles{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+  .tiles .tile:last-child:nth-child(odd){grid-column:1/-1}
+  .tile{padding:11px 12px}.tile .v{font-size:20px}
+  .cards{grid-template-columns:1fr}
+  th,td{padding:8px 9px}
+  .ell{max-width:210px}
+}
+@media(prefers-reduced-motion:reduce){
+  .dot.rec,.bar i:after{animation:none}
+  *{transition:none!important}
+}
 </style></head><body><main>
-<header><h1>twrec</h1><span id="run" class="pill"></span><span id="tgt" class="chips"></span><span id="upd" class="mut num"></span></header>
-<div class="tiles">
- <div class="tile"><div class="k">Recording</div><div class="v num" id="t-rec">–</div></div>
- <div class="tile"><div class="k">Write rate (total)</div><div class="v num" id="t-write">–</div></div>
- <div class="tile"><div class="k">Network ↓ in</div><div class="v num" id="t-rx">–</div></div>
- <div class="tile"><div class="k">Network ↑ out</div><div class="v num" id="t-tx">–</div></div>
- <div class="tile"><div class="k">Disk free</div><div class="v num" id="t-disk">–</div></div>
+<div class="topbar">
+<header>
+  <span class="brand">
+    <span class="brand-mark" aria-hidden="true">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4" fill="currentColor"/><path d="M4.93 19.07a10 10 0 0 1 0-14.14"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+    </span>
+    <h1>twrec</h1>
+  </span>
+  <span id="run" class="pill"><span class="dot"></span>Connecting…</span>
+  <span id="tgt" class="chips"></span>
+  <span id="upd" class="mut num sm-t"></span>
+  <span class="grow"></span>
+  <button type="button" class="icon-btn" id="theme-btn" title="Switch light / dark theme" aria-label="Switch theme">
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+  </button>
+</header>
 </div>
+
+<div class="tiles">
+  <div class="tile" id="tile-rec">
+    <div class="k">Recording <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg></div>
+    <div class="v num" id="t-rec">–</div>
+  </div>
+  <div class="tile">
+    <div class="k">Write rate (total) <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 15h10M7 9h4"/></svg></div>
+    <div class="v num" id="t-write">–</div>
+  </div>
+  <div class="tile">
+    <div class="k">Network ↓ in <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 4v14M6 12l6 6 6-6"/></svg></div>
+    <div class="v num" id="t-rx">–</div>
+  </div>
+  <div class="tile">
+    <div class="k">Network ↑ out <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20V6M6 12l6-6 6 6"/></svg></div>
+    <div class="v num" id="t-tx">–</div>
+  </div>
+  <div class="tile">
+    <div class="k">Disk free <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.66 3.58 3 8 3s8-1.34 8-3V6"/></svg></div>
+    <div class="v num" id="t-disk">–</div>
+    <div class="mini-bar" id="t-disk-bar" style="display:none"><i id="t-disk-fill" style="width:0%"></i></div>
+  </div>
+</div>
+
 <h2>Recording</h2><div id="recs"></div>
-<h2>Other channels</h2><div id="others" class="chips"></div>
+<h2>Other channels</h2><div class="other-wrap"><div id="others" class="chips"></div></div>
 <h2>Uploads</h2><div id="upload"></div>
 <h2>Files on disk</h2>
 <div class="filters">
- <select id="f-ch" aria-label="Channel"><option value="">All channels</option></select>
- <label class="mut">From <input type="date" id="f-from"></label>
- <label class="mut">To <input type="date" id="f-to"></label>
- <span id="f-sum" class="mut num"></span>
+  <select id="f-ch" aria-label="Channel"><option value="">All channels</option></select>
+  <label class="mut">From <input type="date" id="f-from"></label>
+  <label class="mut">To <input type="date" id="f-to"></label>
+  <span id="f-sum" class="mut num sm-t"></span>
 </div>
-<div id="files" class="scroll"></div>
+<div id="files"></div>
 <h2>History</h2><div id="hist"></div>
 </main><script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const B=n=>{if(n==null)return"–";const u=["B","KiB","MiB","GiB","TiB"];let i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(i?1:0)+" "+u[i]};
-const R=n=>n==null?"–":(n*8>=1e6?(n*8/1e6).toFixed(1)+" Mbps":(n*8/1e3).toFixed(0)+" kbps");
-const T=s=>{if(s==null)return"–";s=Math.floor(s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return(h?h+":":"")+String(m).padStart(h?2:1,"0")+":"+String(x).padStart(2,"0")};
-const D=t=>{const d=new Date(t*1000);return d.toLocaleString(undefined,{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"})};
+const safeCls=c=>c==="ok"||c==="bad"||c==="wait"?c:"";
+const safeUrl=u=>{if(typeof u!=="string")return"";return/^https?:\/\//i.test(u)?u:""};
+const B=n=>{if(n==null||!Number.isFinite(n))return"–";const u=["B","KiB","MiB","GiB","TiB"];let i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(i?1:0)+" "+u[i]};
+const R=n=>n==null||!Number.isFinite(n)?"–":(n*8>=1e6?(n*8/1e6).toFixed(1)+" Mbps":(n*8/1e3).toFixed(0)+" kbps");
+const T=s=>{if(s==null||!Number.isFinite(s))return"–";s=Math.max(0,Math.floor(s));const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return(h?h+":":"")+String(m).padStart(h?2:1,"0")+":"+String(x).padStart(2,"0")};
+const D=t=>{if(t==null||!Number.isFinite(t))return"–";const d=new Date(t*1000);return d.toLocaleString(undefined,{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"})};
 const ST={held:["Not uploading",""],uploaded:["Uploaded","ok"],ready:["Queued","wait"],queued:["Queued","wait"],remuxing:["Remuxing","wait"],uploading:["Uploading","wait"],failed:["Failed","bad"],attention:["Needs attention","bad"],recording:["Recording","wait"]};
-const samples={};
-let TLABEL={ia:"IA",youtube:"YouTube"};
+const samples=Object.create(null);
+const TLABEL=Object.assign(Object.create(null),{ia:"IA",youtube:"YouTube"});
+
+// Theme preference (optional override over system preference)
+const root=document.documentElement;
+try{const saved=localStorage.getItem("twrec-theme");if(saved==="light"||saved==="dark")root.dataset.theme=saved}catch(e){}
+$("theme-btn").addEventListener("click",()=>{
+  const dark=root.dataset.theme?root.dataset.theme==="dark":matchMedia("(prefers-color-scheme:dark)").matches;
+  const next=dark?"light":"dark";
+  root.dataset.theme=next;
+  try{localStorage.setItem("twrec-theme",next)}catch(e){}
+});
+
 // The channel's own switches that are off (twrec set-upload or channels.txt); "upload" is the master switch
 const SW=c=>(c.off||[]).map(n=>n==="upload"?`<span class="tag" title="Master upload switch off for this channel: recorded and kept locally">Upload off</span>`
- :`<span class="tag" title="Not uploaded to ${esc(TLABEL[n]||n)} (twrec set-upload ${esc(n)} on to turn it back on)">${esc(TLABEL[n]||n)} off</span>`).join("");
-const M=s=>s<3600?Math.ceil(s/60)+" min":(s/3600).toFixed(1)+" h";
+  :`<span class="tag" title="Not uploaded to ${esc(TLABEL[n]||n)} (twrec set-upload ${esc(n)} on to turn it back on)">${esc(TLABEL[n]||n)} off</span>`).join("");
+const M=s=>{if(!Number.isFinite(s)||s<=0)return"now";return s<3600?Math.ceil(s/60)+" min":(s/3600).toFixed(1)+" h"};
 // One upload target of a file: queued / uploading / failed / uploaded (verifying) / ✓ (verified) / problem
 const TS={pending:["queued","wait"],uploading:["uploading","wait"],failed:["failed","bad"],done:["uploaded","ok"]};
-function TG(t){let[l,c]=TS[t.status]||[t.status,""];
- if(t.status==="done"){if(t.problem){l="problem";c="bad"}else if(t.verified)l="✓";else l="uploaded, verifying"}
- if(t.status==="failed")l+=` · attempt ${t.attempts} · retry in ${M(t.next_try_in)}`;
- const txt=`${esc(t.label)} ${l}`,title=esc(t.problem||t.error||(t.status==="done"&&!t.verified?"Waiting for the target to confirm it has the file":""));
- return t.link?`<a class="tag ${c}" href="${esc(t.link)}" target="_blank" rel="noopener" title="${title}">${txt}</a>`:`<span class="tag ${c}" title="${title}">${txt}</span>`}
+function TG(t){
+  let[l,c]=TS[t.status]||[String(t.status??""),""];
+  if(t.status==="done"){if(t.problem){l="problem";c="bad"}else if(t.verified)l="✓";else l="uploaded, verifying"}
+  if(t.status==="failed")l+=` · attempt ${Number(t.attempts)||0} · retry in ${M(t.next_try_in)}`;
+  const cls=safeCls(c);
+  const txt=`${esc(t.label)} ${esc(l)}`;
+  const title=esc(t.problem||t.error||(t.status==="done"&&!t.verified?"Waiting for the target to confirm it has the file":""));
+  const href=safeUrl(t.link);
+  return href?`<a class="tag ${cls}" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="${title}">${txt}</a>`:`<span class="tag ${cls}" title="${title}">${txt}</span>`;
+}
 const TGS=a=>a&&a.length?`<span class="chips" style="display:inline-flex">${a.map(TG).join("")}</span>`:"";
-const TERR=a=>(a||[]).filter(t=>t.error||t.problem).map(t=>`<div class="mut ell" title="${esc(t.problem||t.error)}">${esc(t.label)}: ${esc(t.problem||t.error)}</div>`).join("");
+const TERR=a=>(a||[]).filter(t=>t.error||t.problem).map(t=>`<div class="mut ell err-line" title="${esc(t.problem||t.error)}">${esc(t.label)}: ${esc(t.problem||t.error)}</div>`).join("");
 // Rate over a sliding window: streamlink writes a whole HLS segment (~2-6 s of video) at once,
 // so two consecutive 2 s polls often see no growth. Averaging over `win` seconds smooths that out.
-function rate(key,val,now,win=30,min=8){let a=samples[key];
- if(!a||val<a[a.length-1][1])a=samples[key]=[];
- a.push([now,val]);while(a.length>2&&now-a[1][0]>=win)a.shift();
- const[t0,v0]=a[0],dt=now-t0;return dt>=min?(val-v0)/dt:null}
+function rate(key,val,now,win=30,min=8){
+  let a=samples[key];
+  if(!a||val<a[a.length-1][1])a=samples[key]=[];
+  a.push([now,val]);while(a.length>2&&now-a[1][0]>=win)a.shift();
+  const[t0,v0]=a[0],dt=now-t0;return dt>=min?(val-v0)/dt:null;
+}
 async function tick(){
- let s;try{s=await(await fetch("api/state",{cache:"no-store"})).json()}catch(e){$("upd").textContent="Connection failed, retrying…";return}
- const now=s.now;
- const recs=s.channels.filter(c=>c.recording),others=s.channels.filter(c=>!c.recording);
- let wsum=0,wany=false;
- recs.forEach(c=>{const r=rate("w:"+c.login,c.bytes,now);c.rate=r;if(r!=null){wsum+=r;wany=true}});
- const rx=s.net?rate("rx",s.net[0],now,10,2):null,tx=s.net?rate("tx",s.net[1],now,10,2):null;
- let ur=null;if(s.upload&&s.upload.total){ur=rate("u:"+s.upload.file,s.upload.sent,now,10,2)}
- s.targets.forEach(t=>TLABEL[t.target]=t.label);
- const tg=s.targets.map(t=>t.problem?`<span title="${esc(t.problem)}">${esc(t.label)} waiting</span>`:esc(t.label)).join(", ");
- $("run").innerHTML=s.running?`<span class="dot on"></span>Watching · ${s.upload_enabled&&s.targets.length?"Uploading to "+tg:s.upload_master?"Uploads off":"Uploads off (upload = false in config.toml)"}`:`<span class="dot"></span>Watcher not running`;
- $("tgt").innerHTML=s.targets.filter(t=>t.problem).map(t=>`<span class="pill" title="Files for ${esc(t.label)} wait until this is fixed"><span class="dot" style="background:var(--warn)"></span>${esc(t.label)}: ${esc(t.problem)}</span>`).join("");
- $("upd").textContent=s.running&&s.last_check_ago!=null?`Last check ${Math.round(s.last_check_ago)}s ago`:"";
- $("t-rec").textContent=`${recs.length} / ${s.channels.length}`;
- $("t-write").textContent=recs.length?(wany?B(wsum)+"/s":"…"):"–";
- $("t-rx").textContent=R(rx);$("t-tx").textContent=R(tx);
- $("t-disk").textContent=s.disk?B(s.disk.free):"–";
- $("recs").innerHTML=recs.length?`<div class="cards">${recs.map(c=>`<div class="card">
-  <div class="top"><span class="name"><span class="dot rec" style="display:inline-block;margin-right:6px"></span>${esc(c.name)}</span><span class="chip"><span class="mut">${esc(c.game)}</span>${SW(c)}</span></div>
-  <div class="title" title="${esc(c.title)}">${esc(c.title)}</div>
-  <div class="kv">
-   <div><div class="k">Recorded</div><div class="v num">${T(c.rec_elapsed)}</div></div>
-   <div><div class="k">Live for</div><div class="v num">${T(c.live_elapsed)}</div></div>
-   <div><div class="k">Write</div><div class="v num">${c.rate!=null?B(c.rate)+"/s":"…"}</div></div>
-   <div><div class="k">Segment</div><div class="v num">${B(c.seg_bytes)}</div></div>
-   <div><div class="k">Segment time</div><div class="v num">${T(c.seg_elapsed)}</div></div>
-   <div><div class="k">Bitrate</div><div class="v num">${c.rate!=null?R(c.rate):"…"}</div></div>
-  </div>${c.segments>1?`<div class="mut" style="margin-top:6px">Segments overlapping</div>`:""}</div>`).join("")}</div>`:`<div class="empty">Nothing recording right now</div>`;
- $("others").innerHTML=others.map(c=>`<span class="chip"><span class="tag ${c.live?"wait":""}">${c.live?"● ":""}${esc(c.login)}${c.live?" waiting to record":""}</span>${SW(c)}</span>`).join("")||`<span class="mut">None</span>`;
- let u="";
- if(s.upload&&s.upload.total){const p=100*s.upload.sent/s.upload.total;
-  const to=s.upload.target==="ia"?`IA <a href="https://archive.org/details/${esc(s.upload.identifier)}" target="_blank">${esc(s.upload.identifier)}</a>`:esc(s.upload.label);
-  u+=`<div class="tile" style="margin-bottom:10px"><div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap"><span>${esc(s.upload.file)} → ${to}</span><span class="num">${p.toFixed(1)}% · ${B(s.upload.sent)} / ${B(s.upload.total)} · ${ur!=null?R(ur):"…"}${ur>0?" · "+T((s.upload.total-s.upload.sent)/ur)+" left":""}</span></div><div class="bar"><i style="width:${p}%"></i></div></div>`}
- const q=s.queue.filter(j=>!(s.upload&&j.file===s.upload.file));
- if(q.length)u+=`<table><tr><th>File</th><th>Item</th><th class="r">Size</th><th>Status</th><th>Targets</th></tr>${q.map(j=>{const[l,c]=ST[j.view]||[j.view,""];
-  return`<tr><td class="ell">${esc(j.file)}</td><td>${esc(j.identifier||"")}</td><td class="r num">${B(j.size)}</td><td><span class="tag ${c}">${l}</span>${j.error?`<div class="mut ell" title="${esc(j.error)}">${esc(j.error)}</div>`:""}</td><td>${TGS(j.targets)}${TERR(j.targets)}</td></tr>`}).join("")}</table>`;
- if(s.derive.length)u+=`<div class="mut" style="margin-top:8px">Awaiting derive: ${s.derive.map(esc).join(", ")}</div>`;
- $("upload").innerHTML=u||`<div class="empty">No files waiting to upload</div>`;
- $("hist").innerHTML=s.history.length?`<table><tr><th>Ended</th><th>Channel</th><th>Title</th><th class="r">Duration</th><th class="r">Size</th><th class="r">Avg</th><th>Upload</th></tr>${s.history.map(h=>{const[l,c]=ST[h.upload]||["–",""];
-  return`<tr><td class="num">${D(h.end)}</td><td>${esc(h.login)}</td><td class="ell" title="${esc(h.title)}">${esc(h.title)}<div class="mut ell">${esc(h.file)}</div></td><td class="r num">${T(h.duration)}</td><td class="r num">${B(h.size)}</td><td class="r num">${h.duration?R(h.size/h.duration):"–"}</td><td>${h.targets&&h.targets.length&&h.upload!=="attention"?TGS(h.targets):`<span class="tag ${c}" title="${esc(h.error||"")}">${l}</span>`}</td></tr>`}).join("")}</table>`:`<div class="empty">No history yet (only recordings finished by this version are logged)</div>`;
+  try{
+    const r=await fetch("api/state",{cache:"no-store"});
+    if(!r.ok)throw new Error("HTTP "+r.status);
+    const s=await r.json();
+    const now=s.now;
+    const recs=s.channels.filter(c=>c.recording),others=s.channels.filter(c=>!c.recording);
+    let wsum=0,wany=false;
+    recs.forEach(c=>{const rt=rate("w:"+c.login,c.bytes,now);c.rate=rt;if(rt!=null){wsum+=rt;wany=true}});
+    const rx=s.net?rate("rx",s.net[0],now,10,2):null,tx=s.net?rate("tx",s.net[1],now,10,2):null;
+    let ur=null;if(s.upload&&s.upload.total){ur=rate("u:"+s.upload.file,s.upload.sent,now,10,2)}
+    s.targets.forEach(t=>{TLABEL[t.target]=t.label});
+    const tg=s.targets.map(t=>t.problem?`<span title="${esc(t.problem)}">${esc(t.label)} waiting</span>`:esc(t.label)).join(", ");
+    $("run").innerHTML=s.running?`<span class="dot on"></span>Watching · ${s.upload_enabled&&s.targets.length?"Uploading to "+tg:s.upload_master?"Uploads off":"Uploads off (upload = false in config.toml)"}`:`<span class="dot"></span>Watcher not running`;
+    $("tgt").innerHTML=s.targets.filter(t=>t.problem).map(t=>`<span class="pill warn" title="Files for ${esc(t.label)} wait until this is fixed"><span class="dot" style="background:var(--warn)"></span>${esc(t.label)}: ${esc(t.problem)}</span>`).join("");
+    $("upd").textContent=s.running&&s.last_check_ago!=null?`Last check ${Math.max(0,Math.round(s.last_check_ago))}s ago`:"";
+    $("tile-rec").classList.toggle("accent-rec",recs.length>0);
+    $("t-rec").innerHTML=`${recs.length} <span class="mut" style="font-size:15px;font-weight:500">/ ${s.channels.length}</span>`;
+    $("t-write").textContent=recs.length?(wany?B(wsum)+"/s":"…"):"–";
+    $("t-rx").textContent=R(rx);$("t-tx").textContent=R(tx);
+    $("t-disk").textContent=s.disk?B(s.disk.free):"–";
+    const dbar=$("t-disk-bar"),dfill=$("t-disk-fill");
+    if(s.disk&&s.disk.total>0){
+      const usedPct=Math.max(0,Math.min(100,100*(1-s.disk.free/s.disk.total)));
+      const freePct=100-usedPct;
+      dbar.style.display="block";
+      dbar.title=`${B(s.disk.free)} free of ${B(s.disk.total)}`;
+      dbar.className="mini-bar"+(freePct<5?" bad":freePct<15?" warn":"");
+      dfill.style.width=usedPct.toFixed(1)+"%";
+    }else{dbar.style.display="none"}
+    $("recs").innerHTML=recs.length?`<div class="cards">${recs.map(c=>`<div class="card">
+      <div class="top"><span class="name"><span class="rec-badge"><span class="dot rec"></span>REC</span>${esc(c.name)}</span><span class="chip">${c.game?`<span class="game-pill">${esc(c.game)}</span>`:""}${SW(c)}</span></div>
+      <div class="title" title="${esc(c.title)}">${esc(c.title)||`<span class="mut">Untitled stream</span>`}</div>
+      <div class="kv">
+        <div><div class="k">Recorded</div><div class="v num">${T(c.rec_elapsed)}</div></div>
+        <div><div class="k">Live for</div><div class="v num">${T(c.live_elapsed)}</div></div>
+        <div><div class="k">Write</div><div class="v num">${c.rate!=null?B(c.rate)+"/s":"…"}</div></div>
+        <div><div class="k">Segment</div><div class="v num">${B(c.seg_bytes)}</div></div>
+        <div><div class="k">Segment time</div><div class="v num">${T(c.seg_elapsed)}</div></div>
+        <div><div class="k">Bitrate</div><div class="v num">${c.rate!=null?R(c.rate):"…"}</div></div>
+      </div>${c.segments>1?`<div class="mut sm-t" style="margin-top:8px">Segments overlapping</div>`:""}</div>`).join("")}</div>`:`<div class="empty">Nothing recording right now</div>`;
+    $("others").innerHTML=others.map(c=>`<span class="chip"><span class="tag ${c.live?"wait":""}">${c.live?"● ":""}${esc(c.login)}${c.live?" · waiting to record":""}</span>${SW(c)}</span>`).join("")||`<span class="mut">None</span>`;
+    let u="";
+    if(s.upload&&s.upload.total>0){
+      const p=Math.max(0,Math.min(100,100*s.upload.sent/s.upload.total));
+      const to=s.upload.target==="ia"?`IA <a href="https://archive.org/details/${encodeURIComponent(s.upload.identifier||"")}" target="_blank" rel="noopener noreferrer">${esc(s.upload.identifier)}</a>`:`<span class="tag wait">${esc(s.upload.label)}</span>`;
+      u+=`<div class="tile up-card"><div class="up-head"><span class="up-file"><span>${esc(s.upload.file)}</span><span class="mut">→</span>${to}</span><span class="num sm-t"><b style="color:var(--fg)">${p.toFixed(1)}%</b> <span class="mut">· ${B(s.upload.sent)} / ${B(s.upload.total)} · ${ur!=null?R(ur):"…"}${ur>0?" · "+T((s.upload.total-s.upload.sent)/ur)+" left":""}</span></span></div><div class="bar"><i style="width:${p.toFixed(2)}%"></i></div></div>`;
+    }
+    const q=s.queue.filter(j=>!(s.upload&&j.file===s.upload.file));
+    if(q.length)u+=`<div class="table-wrap"><table><thead><tr><th>File</th><th>Item</th><th class="r">Size</th><th>Status</th><th>Targets</th></tr></thead><tbody>${q.map(j=>{
+      const[l,c]=ST[j.view]||[String(j.view??""),""];
+      return`<tr><td class="ell" title="${esc(j.file)}">${esc(j.file)}</td><td class="mut">${esc(j.identifier||"")}</td><td class="r num">${B(j.size)}</td><td><span class="tag ${safeCls(c)}">${esc(l)}</span>${j.error?`<div class="mut ell err-line" title="${esc(j.error)}">${esc(j.error)}</div>`:""}</td><td>${TGS(j.targets)}${TERR(j.targets)}</td></tr>`;
+    }).join("")}</tbody></table></div>`;
+    if(s.derive.length)u+=`<div class="mut sm-t" style="margin-top:8px">Awaiting derive: ${s.derive.map(esc).join(", ")}</div>`;
+    $("upload").innerHTML=u||`<div class="empty">No files waiting to upload</div>`;
+    $("hist").innerHTML=s.history.length?`<div class="table-wrap"><table><thead><tr><th>Ended</th><th>Channel</th><th>Title</th><th class="r">Duration</th><th class="r">Size</th><th class="r">Avg</th><th>Upload</th></tr></thead><tbody>${s.history.map(h=>{
+      const[l,c]=ST[h.upload]||["–",""];
+      return`<tr><td class="num mut">${D(h.end)}</td><td><b>${esc(h.login)}</b></td><td class="ell" title="${esc(h.title)}">${esc(h.title)}<div class="mut ell sm-t">${esc(h.file)}</div></td><td class="r num">${T(h.duration)}</td><td class="r num">${B(h.size)}</td><td class="r num">${h.duration?R(h.size/h.duration):"–"}</td><td>${h.targets&&h.targets.length&&h.upload!=="attention"?TGS(h.targets):`<span class="tag ${safeCls(c)}" title="${esc(h.error||"")}">${esc(l)}</span>`}</td></tr>`;
+    }).join("")}</tbody></table></div>`:`<div class="empty">No history yet (only recordings finished by this version are logged)</div>`;
+  }catch(e){
+    $("upd").textContent="Connection failed, retrying…";
+  }finally{
+    setTimeout(tick,2000);
+  }
 }
 // Files on disk: same list and states as `twrec files`. Polled less often because it scans the disk.
 const FC={recording:"wait",remuxing:"wait",uploading:"wait",queued:"wait",failed:"bad",attention:"bad",missing:"bad","uploaded, problem":"bad"};
 let files=null;
 function drawFiles(){
- if(!files)return;
- const sel=$("f-ch"),logins=[...new Set(files.map(f=>f.login))],cur=sel.value;
- if(cur&&!logins.includes(cur))logins.push(cur); // keep the chosen filter even if its last file is gone
- const key=logins.join();
- if(sel.dataset.key!==key){sel.dataset.key=key;
-  sel.innerHTML=`<option value="">All channels</option>`+logins.map(l=>`<option value="${esc(l)}">${esc(l)}</option>`).join("");sel.value=cur}
- const from=$("f-from").value,to=$("f-to").value;
- const list=files.filter(f=>(!cur||f.login===cur)&&(!from||f.date>=from)&&(!to||f.date<=to));
- const sum=a=>`${a.length} file${a.length===1?"":"s"} · ${B(a.reduce((n,f)=>n+f.size,0))}`;
- $("f-sum").textContent=sum(list);
- const groups={};list.forEach(f=>(groups[f.login]??=[]).push(f));
- $("files").innerHTML=list.length?`<table><tr><th>Date</th><th>File</th><th class="r">Size</th><th>Status</th><th>Item</th></tr>${Object.entries(groups).map(([login,a])=>
-  `<tr class="grp"><td colspan="5">${esc(login)} <span class="mut num">${sum(a)}</span></td></tr>`+a.map(f=>{
-   const up=f.status.startsWith("uploaded"),c=FC[f.status]||(up?"ok":"");
-   const item=up&&f.identifier?`<a href="https://archive.org/details/${esc(f.identifier)}" target="_blank">${esc(f.identifier)}</a>`:esc(f.identifier);
-   return`<tr><td class="num" style="white-space:nowrap">${esc(f.date)}</td><td class="ell" title="${esc(f.file)}">${esc(f.file)}</td><td class="r num" style="white-space:nowrap">${B(f.size)}</td><td><span class="tag ${c}">${esc(f.status)}</span> ${TGS(f.targets)}${f.error?`<div class="mut ell" title="${esc(f.error)}">${esc(f.error)}</div>`:""}${TERR(f.targets)}</td><td>${item}</td></tr>`}).join("")).join("")}</table>`
-  :`<div class="empty">${files.length?"No recordings match the filter":"No recordings on disk"}</div>`;
+  if(!files)return;
+  const sel=$("f-ch"),logins=[...new Set(files.map(f=>f.login))],cur=sel.value;
+  if(cur&&!logins.includes(cur))logins.push(cur); // keep the chosen filter even if its last file is gone
+  const key=logins.join("\0");
+  if(sel.dataset.key!==key){
+    sel.dataset.key=key;
+    sel.innerHTML=`<option value="">All channels</option>`+logins.map(l=>`<option value="${esc(l)}">${esc(l)}</option>`).join("");
+    sel.value=cur;
+  }
+  const from=$("f-from").value,to=$("f-to").value;
+  const list=files.filter(f=>(!cur||f.login===cur)&&(!from||f.date>=from)&&(!to||f.date<=to));
+  const sum=a=>`${a.length} file${a.length===1?"":"s"} · ${B(a.reduce((n,f)=>n+f.size,0))}`;
+  $("f-sum").textContent=sum(list);
+  const groups=new Map();
+  list.forEach(f=>{let g=groups.get(f.login);if(!g){g=[];groups.set(f.login,g)}g.push(f)});
+  $("files").innerHTML=list.length?`<div class="table-wrap scroll"><table><thead><tr><th>Date</th><th>File</th><th class="r">Size</th><th>Status</th><th>Item</th></tr></thead><tbody>${[...groups.entries()].map(([login,a])=>
+    `<tr class="grp"><td colspan="5">${esc(login)} <span class="mut num">${sum(a)}</span></td></tr>`+a.map(f=>{
+      const up=String(f.status||"").startsWith("uploaded"),c=safeCls(FC[f.status]||(up?"ok":""));
+      const item=up&&f.identifier?`<a href="https://archive.org/details/${encodeURIComponent(f.identifier)}" target="_blank" rel="noopener noreferrer">${esc(f.identifier)}</a>`:`<span class="mut">${esc(f.identifier)}</span>`;
+      return`<tr><td class="num">${esc(f.date)}</td><td class="ell" title="${esc(f.file)}">${esc(f.file)}</td><td class="r num">${B(f.size)}</td><td><span class="chips"><span class="tag ${c}">${esc(f.status)}</span>${TGS(f.targets)}</span>${f.error?`<div class="mut ell err-line" title="${esc(f.error)}">${esc(f.error)}</div>`:""}${TERR(f.targets)}</td><td>${item}</td></tr>`;
+    }).join("")).join("")}</tbody></table></div>`
+    :`<div class="empty">${files.length?"No recordings match the filter":"No recordings on disk"}</div>`;
 }
 async function tickFiles(){
- try{const r=await fetch("api/files",{cache:"no-store"});if(!r.ok)throw 0;files=(await r.json()).files;drawFiles()}
- catch(e){$("f-sum").textContent="Could not load files, retrying…"}
+  try{
+    const r=await fetch("api/files",{cache:"no-store"});
+    if(!r.ok)throw new Error("HTTP "+r.status);
+    files=(await r.json()).files;
+    drawFiles();
+  }catch(e){
+    $("f-sum").textContent="Could not load files, retrying…";
+  }finally{
+    setTimeout(tickFiles,10000);
+  }
 }
 ["f-ch","f-from","f-to"].forEach(i=>$(i).addEventListener("change",drawFiles));
-tick();setInterval(tick,2000);
-tickFiles();setInterval(tickFiles,10000);
+tick();
+tickFiles();
 </script></body></html>

@@ -38,7 +38,12 @@ def net_bytes() -> list[int] | None:
         if name.strip().startswith(NET_SKIP):
             continue
         f = data.split()
-        rx, tx = rx + int(f[0]), tx + int(f[8])
+        if len(f) < 9:
+            continue
+        try:
+            rx, tx = rx + int(f[0]), tx + int(f[8])
+        except ValueError:
+            continue
     return [rx, tx]
 
 
@@ -123,6 +128,7 @@ def web_snapshot(cfg: Config) -> dict:
     if up and not pid:
         up = None
     if up:
+        up = dict(up)
         up.setdefault("target", "ia")
         up["label"] = TARGET_LABELS.get(up["target"], up["target"])
     try:
@@ -170,22 +176,31 @@ def parse_listen(s: str) -> tuple[str, int]:
     return host or "127.0.0.1", int(port)
 
 
+HTML_CSP = (
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+)
+API_CSP = "default-src 'none'; frame-ancestors 'none'"
+
+
 def serve_web(cfg: Config, host: str, port: int) -> None:
     api = {"/api/state": web_snapshot, "/api/files": web_files}
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 15
+
         def do_GET(self):
             path = self.path.split("?", 1)[0]
             if path in api:
                 try:
                     body = json.dumps(api[path](cfg), ensure_ascii=False).encode()
-                except Exception as e:
+                except Exception:
                     log.exception("Failed to build %s", path)
-                    self.send_error(500, str(e))
+                    self.send_error(500, "Internal Server Error")
                     return
-                ctype = "application/json; charset=utf-8"
+                ctype, csp = "application/json; charset=utf-8", API_CSP
             elif path in ("/", "/index.html"):
-                body, ctype = WEB_HTML.encode(), "text/html; charset=utf-8"
+                body, ctype, csp = WEB_HTML.encode(), "text/html; charset=utf-8", HTML_CSP
             else:
                 self.send_error(404)
                 return
@@ -193,6 +208,10 @@ def serve_web(cfg: Config, host: str, port: int) -> None:
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", csp)
             self.end_headers()
             self.wfile.write(body)
 
