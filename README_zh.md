@@ -6,7 +6,7 @@ Twitch 直播監控錄製，錄完自動上傳 Internet Archive。純 CLI，以 
 
 - 開播檢測：Twitch GQL 批次查詢（做法取自 [biliup](https://github.com/biliup/biliup)），一次最多 30 個頻道
 - 錄製：streamlink（內建 Twitch 廣告過濾），可選擇分段
-- 上傳：直接打 IA S3 API；失敗會以指數退避重試，重啟後也會接續上傳
+- 上傳：直接打 IA S3 API；失敗會以指數退避重試；還沒傳完的檔案重啟後會再上傳（中斷的上傳會從頭開始，IA 不支援續傳）
 - 依賴：`streamlink`；除非設定 `remux_mp4 = false`，否則也需要 `ffmpeg`（含 `ffprobe`；錄完後無損轉 mp4，沒開上傳的頻道也會轉。確認 mp4 內容完整後才會刪除 `.ts`，否則會標成[需要處理](#轉檔失敗時)）
 
 ## 使用
@@ -33,7 +33,7 @@ uv run twrec delete 頻道 日期|檔名…  # 刪除本機錄製檔，見下方
 uv run twrec resolve 檔案 …   # 處理轉 mp4 失敗的檔案，見下方
 ```
 
-想常駐的話，用 tmux 或 systemd user service 執行 `uv run --project /path/to/twitch-recoder twrec -c /path/to/config.toml run` 即可。
+想常駐的話，用 tmux 或 systemd user service 執行 `uv run --project /path/to/twrec twrec -c /path/to/config.toml run` 即可（能正常停止的 systemd 設定見[停止](#停止)）。
 
 ## 個別頻道的上傳開關
 
@@ -138,7 +138,7 @@ uv run twrec delete somechannel 2026-11-28 -y               # 不詢問直接刪
 - 音訊格式（取樣率、聲道或 AAC profile）中途改變：mp4 只能記錄一種格式，播放時可能音調不對、聲音有空隙。不是 AAC 的音訊無法檢查，也會標成需要處理
 - 缺少 `ffmpeg` 或 `ffprobe`
 
-有問題的 mp4 會刪掉，`.ts` 會保留，而且**不會自動上傳、刪除或重試**，重新啟動或執行 `twrec upload --retry` 也一樣。原因會顯示在 log、`twrec status`、`twrec files` 和狀態網頁。其他檔案不受影響，同一個 item 的 derive 也不會等它。轉檔途中停止 twrec 不算失敗，之後會再試（但第三次被中斷就算失敗）。
+有問題的 mp4 會刪掉，`.ts` 會保留，而且**不會自動上傳、刪除或重試**，重新啟動或執行 `twrec upload --retry` 也一樣。原因會顯示在 log、`twrec status`、`twrec files` 和狀態網頁。其他檔案不受影響，同一個 item 的 derive 也不會等它。轉檔途中停止 twrec 不算失敗，不管停幾次，下次執行都會重新轉檔。只有 ffmpeg 或 ffprobe 被其他程序中斷（例如手動 kill）才會計次，第三次就算失敗。
 
 接著選一種方式處理：
 
@@ -156,7 +156,7 @@ uv run twrec resolve somechannel-2026-11-28 --upload-ts        # 直接上傳 .t
 
 ## 停止
 
-在 `twrec run` 的終端機按 **q**（跟 ffmpeg 一樣）或 **Ctrl+C**。在另一個 shell 執行 `twrec stop` 效果相同（跟其他指令一樣，用 `-c` 指到同一份設定）；`kill`（SIGTERM）和關掉終端機（SIGHUP，用 `nohup` 啟動的除外）也一樣。
+在 `twrec run` 的終端機按 **q**（跟 ffmpeg 一樣）或 **Ctrl+C**（q 只在終端機前景執行時有效，背景執行或 systemd 底下不行）。在另一個 shell 執行 `twrec stop` 效果相同（跟其他指令一樣，用 `-c` 指到同一份設定）；`kill`（SIGTERM）和關掉終端機（SIGHUP，用 `nohup` 啟動的除外）也一樣。
 
 ```sh
 uv run twrec stop              # 正常停止，並顯示進度直到它結束
