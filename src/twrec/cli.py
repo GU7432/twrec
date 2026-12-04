@@ -343,7 +343,7 @@ def main() -> None:
     p.add_argument("-v", "--verbose", action="store_true")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init", help="create config.toml and channels.txt").set_defaults(fn=cmd_init)
-    r = sub.add_parser("run", help="watch and record (foreground; Ctrl+C to stop)")
+    r = sub.add_parser("run", help="watch and record (foreground; stop with q, Ctrl+C or `twrec stop`)")
     r.add_argument("--no-upload", action="store_true", help="record only, do not upload")
     r.add_argument("--web", metavar="[HOST:]PORT", help="also serve the status page, e.g. 8787 (binds 127.0.0.1 by default)")
     r.set_defaults(fn=lambda a: Watcher(Config(Path(a.config)), not a.no_upload).run(a.web))
