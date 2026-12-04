@@ -75,6 +75,12 @@ category_id = "20"           # 20 = Gaming, 22 = People & Blogs, 24 = Entertainm
 privacy = "private"          # private / unlisted / public
 made_for_kids = false
 notify_subscribers = false
+# YouTube takes videos of up to 12 hours (and 256 GB). The length of each file is checked with ffprobe first
+max_duration = "11h55m"      # the longest file uploaded as one video (at most 12h; a little less allows for
+                             # timestamp differences); "" or 0 = do not check the length
+too_long = "split"           # a longer file: "split" = upload it as several videos, " (1/2)" etc. added to the
+                             # title, together exactly the original (copied, not re-encoded; streamed by ffmpeg,
+                             # nothing written to disk); "block" = do not upload it, and show why until you deal with it
 
 [web]
 control = false              # true = allow making changes from the status page (requires login; token in web_token)
@@ -83,7 +89,7 @@ public_view = true           # false = require login to view the status page too
 DURATION_RE = re.compile(r"^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$")
 
 
-def parse_duration(s) -> int:
+def parse_duration(s, what: str = "segment length") -> int:
     """'2h' / '90m' / '1h30m' / '45s' or a bare number (seconds) -> seconds; empty -> 0 (no segmenting)."""
     if not s:
         return 0
@@ -91,7 +97,7 @@ def parse_duration(s) -> int:
         return int(s)
     m = DURATION_RE.match(str(s).strip().lower())
     if not m or not any(m.groups()):
-        sys.exit(f"Cannot parse segment length: {s!r} (e.g. 2h, 90m, 1h30m)")
+        sys.exit(f"Cannot parse {what}: {s!r} (e.g. 2h, 90m, 1h30m)")
     h, mi, se = (int(x or 0) for x in m.groups())
     return h * 3600 + mi * 60 + se
 
@@ -114,6 +120,8 @@ def part_vars(job: dict) -> dict:
 TARGETS = ("ia", "youtube")  # in the order they are uploaded to
 TARGET_LABELS = {"ia": "IA", "youtube": "YouTube"}
 YT_PRIVACY = ("private", "unlisted", "public")
+YT_TOO_LONG = ("split", "block")
+YT_MAX_SECONDS = 12 * 3600  # the longest video YouTube takes
 
 
 class Config:
@@ -177,6 +185,12 @@ class Config:
             sys.exit(f"Invalid [youtube] privacy in {self.path}: {self.yt_privacy!r} (one of {', '.join(YT_PRIVACY)})")
         self.yt_made_for_kids = bool(yt.get("made_for_kids", False))
         self.yt_notify = bool(yt.get("notify_subscribers", False))
+        self.yt_max_duration = parse_duration(yt.get("max_duration", "11h55m"), "[youtube] max_duration")
+        if self.yt_max_duration > YT_MAX_SECONDS:
+            sys.exit(f"Invalid [youtube] max_duration in {self.path}: YouTube takes videos of up to 12h")
+        self.yt_too_long = str(yt.get("too_long", "split")).lower()
+        if self.yt_too_long not in YT_TOO_LONG:
+            sys.exit(f"Invalid [youtube] too_long in {self.path}: {self.yt_too_long!r} (one of {', '.join(YT_TOO_LONG)})")
         web = d.get("web", {})
         self.web_control = bool(web.get("control", False))
         self.web_public_view = bool(web.get("public_view", True))

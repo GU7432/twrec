@@ -205,9 +205,27 @@ category_id = "20"           # 20 = 遊戲
 privacy = "private"          # private / unlisted / public
 made_for_kids = false
 notify_subscribers = false
+max_duration = "11h55m"      # 單一影片的最長長度（最多 12h）；"" 或 0 = 不檢查
+too_long = "split"           # 超過時："split"（切段上傳）或 "block"（不上傳）
 ```
 
 範本可用的變數與 IA 相同，另外多了 `{part}`（分段編號）與 `{part_suffix}`（` p2` 等，沒有分段編號的檔案為空）。每個檔案是一部影片：開了 `segment` 就是每段一部。
+
+### 超過單一影片長度上限的檔案
+
+YouTube 影片最長 12 小時（且不超過 256 GB），而且要等整個檔案傳完才會拒收。所以上傳 YouTube 前，twrec 會先用 ffprobe 讀取檔案長度（每個檔案只讀一次）。長度超過 `max_duration`（預設 `11h55m`，略低於 12 小時以容許時間戳誤差）或大於 256 GB 的檔案，依 `too_long` 處理：
+
+- **`"split"`**（預設）：以最少的段數、長度大致相同地分成多部影片上傳，標題加上 ` (1/2)`、` (2/2)` 等，說明加上「Part 1 of 2」。所有分段合起來**和原檔完全相同**：每一個影像、聲音封包都剛好在某一段裡出現一次，原樣複製（不重新編碼），不缺也不重疊。切點都在關鍵影格之前，所以每段都從完整的畫面開始
+  - **不寫入硬碟**：每一段都由 ffmpeg 讀出原檔中對應的那一段，以分段式 mp4（fragmented MP4；一般的 mp4 無法寫進 pipe）輸出到 pipe，邊產生邊上傳。硬碟的讀取量和整檔上傳一樣，也不佔額外空間。原檔不動，IA 仍上傳完整檔案
+  - **成為影片前先驗證**：YouTube 收到最後一塊資料才會把上傳變成影片，而最後一塊要等 ffmpeg 結束、驗證通過才會送出。ffmpeg 會列出讀到的每個封包（含原始時間戳），必須確認：讀取範圍超過這一段的前後兩端（邊緣沒有漏掉）、這一段從關鍵影格開始、封包數正好是應有的數量（ffprobe 會清點實際送出的封包），最後一段還要確認所有分段的封包總數等於原檔。任何一項不符，這一段就不會完成，會顯示錯誤並稍後重試。YouTube 處理完成後，每部影片的長度也必須和該段相符，否則標為 `uploaded, problem` 並保留本機檔案
+  - **失敗或重啟後續傳**：已上傳的分段不會重傳，上傳到一半的分段從中斷處繼續。ffmpeg 每次產生的位元組都相同，並以先前送出內容的雜湊確認；若不同（例如中途更新了 ffmpeg），該段會從頭重傳
+  - 上傳時不會事先告訴 YouTube 這一段的大小，最後才告知。若 YouTube 不接受，就會先把每一段多讀一次，只為了得知大小（仍然不寫入硬碟），此時狀態會顯示「Preparing YouTube part 1/2」
+  - 上傳期間 `twrec status` 與狀態網頁會顯示正在傳第幾段（`→ YouTube (part 1/2)`）。所有分段都處理完成後才算上傳到 YouTube；狀態網頁會列出每一段的連結
+  - 需要 **FFmpeg 5.0 以上**（用它的 noise bitstream filter 依時間戳丟掉段外的封包）。版本太舊時，檔案會標為阻擋並說明原因，直到更新 ffmpeg 並重試；`twrec run` 啟動時也會警告
+  - 來源是 `.ts`（`remux_mp4 = false`）時，封包會轉成 mp4 的格式（和 remux 時一樣），而計算原檔的封包數需要多讀一次檔案
+- **`"block"`**：完全不上傳到 YouTube，不消耗頻寬與配額。該檔案的 YouTube 目標會標為失敗並**阻擋（blocked）**，在 log、`twrec status`（「Blocked …」）與狀態網頁（「YouTube failed · blocked」）顯示實際長度與原因。不會自動重試，本機檔案保留。可以改 `too_long` 或 `max_duration`（下一輪會自動再試）、手動重試（`twrec upload --retry` 或網頁上的「Retry now」），或自行上傳後用 `twrec delete` 刪除
+
+沒有 ffprobe（或讀不出長度）時，檔案會照原樣上傳，並在 log 留下警告。錄影時設定 `segment` 可以從一開始就讓檔案不會太長。
 
 上傳方式：
 
@@ -219,7 +237,7 @@ notify_subscribers = false
 
 - **沒通過 Google 稽核的 API 專案只能上傳私人影片**：不論 `privacy` 怎麼設，YouTube 都會把影片鎖成私人。要公開的話，請在 YouTube Studio 手動更改，或申請[稽核](https://support.google.com/youtube/contact/yt_api_form)
 - **配額**：每個專案每天有固定配額，每次上傳都會用掉一部分（扣多少曾經調整過，請看 Google 的配額計算機），同一專案的所有程式共用
-- 沒有完成[電話驗證](https://www.youtube.com/verify)的帳號不能上傳超過 15 分鐘的影片。影片最長 12 小時（或 256 GB），直播更長的話請用 `segment`
+- 沒有完成[電話驗證](https://www.youtube.com/verify)的帳號不能上傳超過 15 分鐘的影片。影片最長 12 小時（或 256 GB），見[超過單一影片長度上限的檔案](#超過單一影片長度上限的檔案)
 - 上傳別人的直播前請確認著作權；Content ID 聲明與警告會算在你的頻道上
 
 ## 停止

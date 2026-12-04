@@ -24,7 +24,7 @@ from urllib.parse import parse_qs, urlparse
 from .config import MASTER, TARGET_LABELS, TARGETS, Config, read_channel_opts
 from .jobs import _derive_queue, _verify_queue, job_view, list_jobs, local_files, verify_view, watcher_pid
 from .stopping import cli_stopping
-from .upload import target_link, target_problem
+from .upload import target_link, target_links, target_problem
 from .util import fsize, parse_time, read_jsonl
 from .web_control import COOKIE_NAME, MAX_BODY_BYTES, WebControl, check_same_origin
 from .youtube import token_info
@@ -66,11 +66,15 @@ def target_views(per: list[dict], now: float) -> list[dict]:
         if v["status"] == "done":
             v["verified"] = bool(t.get("verified"))
             v["link"] = target_link(t["target"], t)
+            if len(links := target_links(t["target"], t)) > 1:  # a file uploaded to YouTube in parts
+                v["links"] = links
             if t.get("problem"):
                 v["problem"] = t["problem"]
         if t.get("error"):
             v["error"] = str(t["error"])[:400]
-        if v["status"] == "failed":
+        if v["status"] == "failed" and t.get("blocked"):
+            v.update(attempts=t.get("attempts", 0), blocked=True)  # not retried until the settings change
+        elif v["status"] == "failed":
             v.update(attempts=t.get("attempts", 0), next_try_in=max(0, t.get("next_try", 0) - now))
         out.append(v)
     return out

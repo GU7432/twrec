@@ -423,7 +423,7 @@ def test_youtube_verify(both, monkeypatch, status, expected):
     twrec.youtube._tokens.clear()
     cfg = both()
     monkeypatch.setattr(requests, "post", lambda *a, **k: resp(200, {"access_token": "at"}))
-    monkeypatch.setattr(requests, "request", lambda *a, **k: resp(200, {"items": [{"status": {
+    monkeypatch.setattr(requests, "request", lambda *a, **k: resp(200, {"items": [{"id": "v", "status": {
         "uploadStatus": status, "rejectionReason": "duplicate"}}]}))
     assert twrec.youtube.verify(cfg, {"video_id": "v"}) == expected
 

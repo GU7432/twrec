@@ -120,11 +120,14 @@ def parse_time(s: str) -> datetime:
 
 class UploadError(RuntimeError):
     """An upload to a target failed. retry_at: when to try again, if the target knows better than the
-    usual backoff (e.g. YouTube's daily quota resets at midnight Pacific time)."""
+    usual backoff (e.g. YouTube's daily quota resets at midnight Pacific time). blocked: retrying would
+    not help as long as the target's settings stay as they are (see policy() of the target module); it
+    is then only tried again once they change, or when the user retries it."""
 
-    def __init__(self, message: str, retry_at: float | None = None):
+    def __init__(self, message: str, retry_at: float | None = None, blocked: str | None = None):
         super().__init__(message)
         self.retry_at = retry_at
+        self.blocked = blocked
 
 
 # ───────────────────────── Stopping ─────────────────────────

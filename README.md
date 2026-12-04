@@ -205,9 +205,27 @@ category_id = "20"           # 20 = Gaming
 privacy = "private"          # private / unlisted / public
 made_for_kids = false
 notify_subscribers = false
+max_duration = "11h55m"      # longest file uploaded as one video (at most 12h); "" or 0 = no check
+too_long = "split"           # longer files: "split" (cut into parts) or "block" (not uploaded)
 ```
 
 Templates have the same variables as the IA ones, plus `{part}` (the part number) and `{part_suffix}` (` p2` etc., empty for a file without a part number). Each file becomes one video: with `segment`, one video per segment.
+
+### Files too long for one video
+
+YouTube takes videos of up to 12 hours (and 256 GB), and only says no once the whole file has been uploaded. So before a YouTube upload, twrec reads the file's length with ffprobe (once per file). A file longer than `max_duration` (default `11h55m`, a little under 12 hours to allow for timestamp differences) or larger than 256 GB is handled according to `too_long`:
+
+- **`"split"`** (the default): the file is uploaded as several videos, as few as needed, of about the same length, with ` (1/2)`, ` (2/2)` etc. added to the title and "Part 1 of 2" to the description. Together they are **exactly the original**: every video and audio packet is in exactly one part, copied as it is (not re-encoded), with nothing missing and nothing in two parts. Each part is cut just before a keyframe, so each one starts with a whole picture
+  - **Nothing is written to disk**: for each part, ffmpeg reads that stretch of the file and writes it to a pipe as a fragmented mp4 (a plain mp4 cannot be written to a pipe), which is uploaded as it comes. So it costs as much disk I/O as uploading the file whole, and no extra space. The original is left alone, and IA still gets it whole
+  - **Checked before it becomes a video**: YouTube only makes an upload into a video once its last bytes arrive, and those are only sent after ffmpeg finished and the part was checked: ffmpeg lists every packet it read (with the original timestamps), which has to show that it read past both ends of the part, that the part starts with a keyframe and has exactly the packets it should (ffprobe counts those that were sent), and, for the last part, that all parts together have as many packets as the original. Otherwise the part is not finished, the error is shown, and it is tried again later. Once YouTube has processed the videos, each has to be as long as its part, or the file is marked `uploaded, problem` and kept
+  - **Carries on after a failure or restart**: parts already uploaded are not uploaded again, and the upload of a part carries on where it was. ffmpeg makes the same bytes every time; a hash of what was sent before makes sure of that, and if they differ (e.g. ffmpeg was updated in between), that part starts over
+  - YouTube is not told the size of a part until its end. Should it not take that, each part is read once more first, only to learn its size (still nothing written); the status then shows "Preparing YouTube part 1/2"
+  - While uploading, `twrec status` and the status page show which part (`→ YouTube (part 1/2)`). The file counts as on YouTube once every part has been processed; the status page links to every part
+  - Needs **FFmpeg 5.0 or later** (its noise bitstream filter drops the packets outside a part by their timestamps). With an older one, the file is marked blocked with that reason until ffmpeg is updated and it is retried; `twrec run` warns at the start
+  - From a `.ts` (with `remux_mp4 = false`), the packets are framed as in an mp4 (as when remuxing), and counting the original's packets takes one more read of the file
+- **`"block"`**: the file is not uploaded to YouTube at all, so no bandwidth or quota is used. Its YouTube target is marked failed and **blocked**, with its length and why, in the log, `twrec status` ("Blocked …") and the status page ("YouTube failed · blocked"). It is not retried by itself and the local file is kept. Either change `too_long` or `max_duration` (the next pass tries again by itself), retry it by hand (`twrec upload --retry`, or "Retry now" on the page), or upload it yourself and delete it with `twrec delete`
+
+Without ffprobe (or if it cannot read the length), the file is uploaded as it is, with a warning in the log. Setting `segment` while recording keeps files short in the first place.
 
 How uploading works:
 
@@ -219,7 +237,7 @@ Limits to know about:
 
 - **API projects that have not passed Google's audit can only upload private videos**: YouTube locks them to private, whatever `privacy` says. To publish, change the video by hand in YouTube Studio, or apply for the [audit](https://support.google.com/youtube/contact/yt_api_form)
 - **Quota**: every project gets a daily quota, and each upload uses part of it (how much has changed over time; see Google's quota calculator). It is shared by every program using the same project
-- An account that is not [phone-verified](https://www.youtube.com/verify) cannot upload videos longer than 15 minutes. Videos can be up to 12 hours (or 256 GB): with longer streams, use `segment`
+- An account that is not [phone-verified](https://www.youtube.com/verify) cannot upload videos longer than 15 minutes. Videos can be up to 12 hours (or 256 GB): see [Files too long for one video](#files-too-long-for-one-video)
 - Before uploading other people's streams, check copyright; Content ID claims and strikes go to your channel
 
 ## Stopping

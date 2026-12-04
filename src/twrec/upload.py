@@ -29,7 +29,9 @@ log = logging.getLogger("twrec")
 # Each target module has: problem(cfg) -> why it cannot upload now, or None;
 # upload(cfg, job, state, media, progress, save) -> info to keep (raises on failure);
 # verify(cfg, info) -> "ok" | "pending" | None (lookup failed) | ("reupload", why, replace) | ("problem", why);
-# link(info); housekeeping(cfg, force); VERIFY_TIMES = (first check after upload, interval between checks)
+# link(info); housekeeping(cfg, force); VERIFY_TIMES = (first check after upload, interval between checks).
+# Optional: links(info) when an upload made several (YouTube: a file cut into parts); policy(cfg), the
+# settings that UploadError.blocked refers to: a target blocked under other settings is tried again.
 IMPL = {"ia": ia, "youtube": youtube}
 
 
@@ -42,6 +44,31 @@ def target_link(target: str, info: dict) -> str:
         return IMPL[target].link(info)
     except (KeyError, TypeError):
         return ""
+
+
+def target_links(target: str, info: dict) -> list[str]:
+    try:
+        links = getattr(IMPL[target], "links", None)
+        return links(info) if links else [IMPL[target].link(info)]
+    except (KeyError, TypeError):
+        return []
+
+
+def is_blocked(cfg: Config, target: str, state: dict) -> bool:
+    """Whether a target failed in a way that retrying will not fix, under the settings it has now."""
+    blocked = state.get("blocked")
+    policy = getattr(IMPL.get(target), "policy", None)
+    return bool(blocked) and policy is not None and blocked == policy(cfg)
+
+
+def is_due(cfg: Config, target: str, state: dict, now: float, retry: bool = False) -> bool:
+    """Whether an upload to a target that is pending is due: not if it failed, until its next try (with
+    retry: right away), and not at all while it is blocked (unless retried by hand)."""
+    if state.get("status") != "failed" or retry:
+        return True
+    if state.get("blocked"):
+        return not is_blocked(cfg, target, state)
+    return now >= state.get("next_try", 0)
 
 
 def ready_targets(cfg: Config, warn: dict | None = None) -> list[str]:
@@ -91,7 +118,7 @@ def process_job(cfg: Config, path: Path, progress, retry: bool = False, on_start
         ready = set(ready_targets(cfg))
         now = time.time()
         due = [t for t in pending_targets(job, active) if t in ready and (only is None or t in only)
-               and (retry or targets.get(t, {}).get("status") != "failed" or now >= targets[t].get("next_try", 0))]
+               and is_due(cfg, t, targets.get(t, {}), now, retry)]
         finished = bool(active) and not pending_targets(job, active)
         if not due and not finished:
             # Nothing to upload now: only finalize and remux it, as with uploads off
@@ -163,10 +190,18 @@ def upload_to(cfg: Config, path: Path, job: dict, target: str, media: Path, size
         raise
     except Exception as e:
         state["attempts"] = state.get("attempts", 0) + 1
+        job["status"] = "ready"
+        if blocked := getattr(e, "blocked", None):
+            state.update(status="failed", error=str(e), blocked=blocked)
+            state.pop("next_try", None)
+            write_json(path, job)
+            log.error("%s upload of %s blocked: %s (not retried automatically; the local file is kept)",
+                      label, media.name, state["error"])
+            return False
         delay = min(6 * 3600, 300 * 2 ** (state["attempts"] - 1))
         retry_at = getattr(e, "retry_at", None) or time.time() + delay
         state.update(status="failed", error=str(e) or repr(e), next_try=retry_at)
-        job["status"] = "ready"
+        state.pop("blocked", None)
         write_json(path, job)
         log.error("%s upload of %s failed: %s (retrying in %d min)", label, media.name, state["error"],
                   max(0, retry_at - time.time()) // 60)

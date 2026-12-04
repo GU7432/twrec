@@ -46,7 +46,7 @@ from .stopping import (
     stop_leftovers,
     stop_watcher,
 )
-from .upload import housekeeping, process_job, ready_targets, target_problem
+from .upload import housekeeping, is_blocked, process_job, ready_targets, target_problem
 from .util import RateTracker, Stopped, check_stop, hms, human
 from .web import parse_listen, serve_web
 from .web_control import ensure_web_token, rotate_web_token
@@ -325,10 +325,17 @@ def cmd_status(args) -> None:
             rate = up.get("rate")
             speed = f"  {human(rate)}/s" if rate and rate > 0 else ""
             print(f"Preparing (MD5): {up['file']}  [{bar}]  {pct:.1f}%  ({human(up['sent'])} / {human(up['total'])}){speed}")
+        elif up.get("phase") == "preparing":
+            print(f"Preparing YouTube part {up.get('part')}: {up['file']}  {pct:.1f}%  "
+                  f"(~{human(up['sent'])} / ~{human(up['total'])})")
         else:
             target = up.get("target", "ia")
             where = f"archive.org/details/{up['identifier']}" if target == "ia" else TARGET_LABELS.get(target, target)
-            print(f"Uploading: {up['file']}  {pct:.1f}%  ({human(up['sent'])} / {human(up['total'])})  → {where}")
+            about = ""
+            if up.get("part"):  # a file too long for one video: the size of a part is only known at its end
+                where += f" (part {up['part']})"
+                about = "~"
+            print(f"Uploading: {up['file']}  {pct:.1f}%  ({human(up['sent'])} / {about}{human(up['total'])})  → {where}")
     current = [x for x in jobs if up and x[0].get("file") == up.get("file")]
     held = [x for x in jobs if x[2] == "held"]
     active = [x for x in jobs if x[2] in ("queued", "remuxing", "hashing", "uploading") and x not in current]
@@ -336,11 +343,18 @@ def cmd_status(args) -> None:
     finishing = [x for x in active if not x[1]]  # uploads were turned off, but this step still finishes
     failed = [x for x in jobs if x[2] == "failed"]
     attention = [x[0] for x in jobs if x[2] == "attention"]
+    blocked = [(j, t) for j, _, _, per in jobs for t in per if t.get("status") == "failed" and is_blocked(cfg, t["target"], t)]
     if attention:
         print(f"Needs attention (not uploaded, see `twrec resolve -h`): {len(attention)}")
     for j in attention:
         print(f"  ! {j['file']}  {j.get('error', '')}")
-    print(f"Queued: {len(waiting)}, failed (will retry): {len(failed)}, held locally (upload off): {len(held)}")
+    if blocked:
+        print(f"Blocked, not retried by itself (change the settings, or `twrec upload --retry`): {len(blocked)}")
+    for j, t in blocked:
+        print(f"  ! {j['file']}  {TARGET_LABELS.get(t['target'], t['target'])}: {t.get('error', '')}")
+    retrying = [x for x in failed if any(t.get("status") == "failed" and not is_blocked(cfg, t["target"], t)
+                                         for t in x[3])]
+    print(f"Queued: {len(waiting)}, failed (will retry): {len(retrying)}, held locally (upload off): {len(held)}")
     for j, _, st, per in waiting:
         st_note = f"  ({st})" if st in ("remuxing", "hashing", "uploading") else ""
         print(f"  · {j['file']}  → {j.get('identifier', '?')}{st_note}" + (f"  [{describe_targets(per)}]" if per else ""))
@@ -356,7 +370,7 @@ def cmd_status(args) -> None:
         print(f"  {mark} {Path(key).name}  {status}  [{describe_targets(per)}]")
     for j, _, _, per in failed:
         for t in per:
-            if t.get("status") != "failed":
+            if t.get("status") != "failed" or is_blocked(cfg, t["target"], t):
                 continue
             mins = max(0, int((t.get("next_try", 0) - time.time()) / 60))
             print(f"  ✗ {j['file']}  {TARGET_LABELS.get(t['target'], t['target'])} failed {t.get('attempts')} "
@@ -389,9 +403,17 @@ def cmd_upload(args) -> None:
 
     tracker = RateTracker()
     printed_progress = False
+    step = [None]  # (phase, part) of a file that is too long for YouTube: preparing or uploading part 1/2 etc.
 
-    def progress(sent, total):
+    def progress(sent, total, phase=None, part=None):
         nonlocal printed_progress
+        if phase and step[0] != (phase, part):
+            step[0] = (phase, part)
+            if printed_progress:
+                print()
+                printed_progress = False
+            tracker.reset()
+            print(f"  {'Preparing' if phase == 'preparing' else 'Uploading'} part {part}")
         pct = 100 * sent / total if total else 100.0
         rate = tracker.update(sent)
         speed = f"  {human(rate)}/s" if rate and rate > 0 else ""
@@ -412,6 +434,7 @@ def cmd_upload(args) -> None:
             print()
             printed_progress = False
         tracker.reset()
+        step[0] = None
         print(f"{job['file']} → {TARGET_LABELS[target]}")
 
     opts = read_channel_opts(cfg.channels_file)

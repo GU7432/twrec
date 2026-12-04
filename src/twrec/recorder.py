@@ -17,6 +17,7 @@ from pathlib import Path
 
 import requests
 
+from . import youtube
 from .config import TARGET_LABELS, Config, read_channel_opts
 from .jobs import finalize_job, job_identifier, list_jobs, lock_path, remux_only, reset_interrupted
 from .stopping import Keys, describe_leftover, leftover_processes
@@ -506,9 +507,15 @@ class Watcher:
         def on_start(job, size, target):  # not any earlier: finalizing and remuxing change the file name
             _start_state(job, size, "uploading", target)
 
-        def progress(sent, total):
-            if self.upload_state is not None:
-                self.upload_state = {**self.upload_state, "sent": sent, "total": total, "rate": tracker.update(sent)}
+        def progress(sent, total, phase=None, part=None):
+            # phase/part: while a file too long for YouTube is cut into parts and each one uploaded
+            st = self.upload_state
+            if st is None:
+                return
+            if phase and (phase, part) != (st.get("phase"), st.get("part")):
+                tracker.reset()
+                st = {**st, "phase": phase, "part": part}
+            self.upload_state = {**st, "sent": sent, "total": total, "rate": tracker.update(sent)}
 
         while not self.stop_ev.is_set():
             did = False
@@ -638,6 +645,14 @@ class Watcher:
                     if not shutil.which(tool):
                         log.warning("%s not found: recordings will need attention instead of being uploaded "
                                     "(install it, or set remux_mp4 = false)", tool)
+            if self.upload and "youtube" in self.run_targets and cfg.yt_max_duration:
+                for tool in ("ffprobe", "ffmpeg") if cfg.yt_too_long == "split" else ("ffprobe",):
+                    if not shutil.which(tool):
+                        log.warning("%s not found: files too long for YouTube cannot be %s", tool,
+                                    "checked" if tool == "ffprobe" else "uploaded in parts")
+                if cfg.yt_too_long == "split" and shutil.which("ffmpeg") and not youtube.ffmpeg_can_split():
+                    log.warning("ffmpeg %s is too old to upload files too long for YouTube in parts (needs 5.0 or "
+                                "later): they will wait until it is updated", youtube.ffmpeg_version())
             if self.upload or cfg.remux_mp4:
                 self.worker_thread = threading.Thread(target=self.worker, daemon=True, name="worker")
                 self.worker_thread.start()
@@ -672,7 +687,7 @@ class Watcher:
         out = [f"recording {r.login}" for r in recs if r.is_alive()]
         if self.worker_thread and self.worker_thread.is_alive():
             if self.upload_state:
-                what = "hashing" if self.upload_state.get("phase") == "hashing" else "upload"
+                what = {"hashing": "hashing", "preparing": "preparing"}.get(self.upload_state.get("phase"), "upload")
                 out.append(f"{what} of {self.upload_state['file']}")
             elif self.activity:
                 out.append(f"processing {self.activity}")

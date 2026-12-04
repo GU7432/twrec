@@ -833,12 +833,13 @@ const TS={pending:["queued","wait"],uploading:["uploading","wait"],failed:["fail
 function TG(t){
   let[l,c]=TS[t.status]||[String(t.status??""),""];
   if(t.status==="done"){if(t.problem){l="problem";c="bad"}else if(t.verified)l="✓";else l="uploaded, verifying"}
-  if(t.status==="failed")l+=` · attempt ${Number(t.attempts)||0} · retry in ${M(t.next_try_in)}`;
+  if(t.status==="failed")l+=t.blocked?" · blocked":` · attempt ${Number(t.attempts)||0} · retry in ${M(t.next_try_in)}`;
   const cls=safeCls(c);
   const txt=`${esc(t.label)} ${esc(l)}`;
   const title=esc(t.problem||t.error||(t.status==="done"&&!t.verified?"Waiting for the target to confirm it has the file":""));
   const href=safeUrl(t.link);
-  return href?`<a class="tag ${cls}" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="${title}">${txt}</a>`:`<span class="tag ${cls}" title="${title}">${txt}</span>`;
+  const more=(t.links||[]).slice(1).map((u,i)=>safeUrl(u)?`<a class="tag ${cls}" href="${esc(safeUrl(u))}" target="_blank" rel="noopener noreferrer" title="Part ${i+2} of ${t.links.length}">p${i+2}</a>`:"").join("");
+  return (href?`<a class="tag ${cls}" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="${title}">${txt}${more?" p1":""}</a>`:`<span class="tag ${cls}" title="${title}">${txt}</span>`)+more;
 }
 const TGS=a=>a&&a.length?`<span class="chips" style="display:inline-flex">${a.map(TG).join("")}</span>`:"";
 const TERR=a=>(a||[]).filter(t=>t.error||t.problem).map(t=>`<div class="mut ell err-line" title="${esc(t.problem||t.error)}">${esc(t.label)}: ${esc(t.problem||t.error)}</div>`).join("");
@@ -924,7 +925,7 @@ function renderState(s){
   let wsum=0,wany=false;
   recs.forEach(c=>{const rt=rate("w:"+c.login,c.bytes,now);c.rate=rt;if(rt!=null){wsum+=rt;wany=true}});
   const rx=s.net?rate("rx",s.net[0],now,10,2):null,tx=s.net?rate("tx",s.net[1],now,10,2):null;
-  let ur=null;if(s.upload&&s.upload.total){const ukey="u:"+(s.upload.phase||"uploading")+":"+(s.upload.target||"")+":"+s.upload.file;const sampled=rate(ukey,s.upload.sent,now,10,2);ur=sampled!=null?sampled:(Number.isFinite(s.upload.rate)&&s.upload.rate>0?s.upload.rate:null)}
+  let ur=null;if(s.upload&&s.upload.total){const ukey="u:"+(s.upload.phase||"uploading")+":"+(s.upload.target||"")+":"+(s.upload.part||"")+":"+s.upload.file;const sampled=rate(ukey,s.upload.sent,now,10,2);ur=sampled!=null?sampled:(Number.isFinite(s.upload.rate)&&s.upload.rate>0?s.upload.rate:null)}
   s.targets.forEach(t=>{TLABEL[t.target]=t.label});
   const tg=s.targets.map(t=>t.problem?`<span title="${esc(t.problem)}">${esc(t.label)} waiting</span>`:esc(t.label)).join(", ");
   const run=$("run");
@@ -967,10 +968,13 @@ function renderState(s){
   let u="";
   if(s.upload&&s.upload.total>0){
     const p=Math.max(0,Math.min(100,100*s.upload.sent/s.upload.total));
-    const hashing=s.upload.phase==="hashing";
-    const to=s.upload.target==="ia"?`IA <a href="https://archive.org/details/${encodeURIComponent(s.upload.identifier||"")}" target="_blank" rel="noopener noreferrer">${esc(s.upload.identifier)}</a>`:`<span class="tag wait">${esc(s.upload.label)}</span>`;
-    const head=hashing?`<span class="tag wait">Preparing (MD5)</span><span>${esc(s.upload.file)}</span>`:`<span>${esc(s.upload.file)}</span><span class="mut">→</span>${to}`;
-    const spd=ur!=null?(hashing?B(ur)+"/s":R(ur)):"…";
+    const hashing=s.upload.phase==="hashing",preparing=s.upload.phase==="preparing";
+    const part=s.upload.part?` (${esc(s.upload.part)})`:"";
+    const to=s.upload.target==="ia"?`IA <a href="https://archive.org/details/${encodeURIComponent(s.upload.identifier||"")}" target="_blank" rel="noopener noreferrer">${esc(s.upload.identifier)}</a>`:`<span class="tag wait">${esc(s.upload.label)}${part}</span>`;
+    const head=hashing?`<span class="tag wait">Preparing (MD5)</span><span>${esc(s.upload.file)}</span>`
+      :preparing?`<span class="tag wait" title="Too long for one YouTube video: reading this part once to learn its size">Preparing YouTube part${part}</span><span>${esc(s.upload.file)}</span>`
+      :`<span>${esc(s.upload.file)}</span><span class="mut">→</span>${to}`;
+    const spd=ur!=null?(hashing||preparing?B(ur)+"/s":R(ur)):"…";
     u+=`<div class="tile up-card"><div class="up-head"><span class="up-file">${head}</span><span class="num sm-t"><b style="color:var(--fg)">${p.toFixed(1)}%</b> <span class="mut">· ${B(s.upload.sent)} / ${B(s.upload.total)} · ${spd}${ur>0?" · "+T((s.upload.total-s.upload.sent)/ur)+" left":""}</span></span></div><div class="bar"><i style="width:${p.toFixed(2)}%"></i></div></div>`;
   }
   const q=s.queue.filter(j=>!(s.upload&&j.file===s.upload.file));

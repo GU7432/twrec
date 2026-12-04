@@ -780,6 +780,7 @@ def retry_job(cfg: Config, path: Path) -> list[str]:
         for t, state in targets.items():
             if state.get("status") == "failed":
                 state["next_try"] = 0
+                state.pop("blocked", None)
                 retried.append(t)
         if retried:
             write_json(path, job)
