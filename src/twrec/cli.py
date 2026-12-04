@@ -32,8 +32,15 @@ from .jobs import (
     watcher_pid,
 )
 from .recorder import Twitch, Watcher
-from .stopping import describe_leftover, describe_stopping, leftover_processes, stop_leftovers, stop_watcher
-from .util import hms, human
+from .stopping import (
+    cli_stopping,
+    describe_leftover,
+    describe_stopping,
+    leftover_processes,
+    stop_leftovers,
+    stop_watcher,
+)
+from .util import Stopped, check_stop, hms, human
 from .web import parse_listen, serve_web
 
 
@@ -175,11 +182,14 @@ def cmd_resolve(args) -> None:
     if len(found) > 1:
         sys.exit("Several files match, give the path instead:\n" + "\n".join(f"  {e['path']}" for e in found))
     ts = found[0]["path"]
-    try:
-        media = resolve_job(cfg, found[0]["job_path"], mp4=Path(args.use) if args.use else None,
-                            upload_ts=args.upload_ts)
-    except (OSError, ValueError, LookupError, Interrupted) as e:
-        sys.exit(f"{ts.name}: {e}")
+    with cli_stopping():
+        try:
+            media = resolve_job(cfg, found[0]["job_path"], mp4=Path(args.use) if args.use else None,
+                                upload_ts=args.upload_ts)
+        except Stopped:
+            sys.exit("Stopped")
+        except (OSError, ValueError, LookupError, Interrupted) as e:
+            sys.exit(f"{ts.name}: {e}")
     print(f"Resolved: {media.name} is uploaded as usual if uploads are on (by `twrec run` or `twrec upload`)")
     if args.use and ts.exists():
         print(f"The original is kept; delete it yourself once the mp4 is fine: {ts}")
@@ -307,14 +317,22 @@ def cmd_upload(args) -> None:
         print(f"\r  {100 * sent / total:5.1f}%  {human(sent)} / {human(total)}", end="", flush=True)
 
     opts = read_channel_opts(cfg.channels_file)
-    for path, job in list_jobs(cfg):
-        if not opts.get(job.get("login"), True):
-            continue  # uploads disabled for this channel
-        # Never write `job` back here: it was read without the lock, and the watcher may have finished it since
-        process_job(cfg, path, progress, retry=args.retry)
-        print()
-    maybe_derive(cfg, force=True)  # derive immediately for items with nothing still recording
-    maybe_verify(cfg, check_now=True)
+    with cli_stopping():
+        try:
+            for path, job in list_jobs(cfg):
+                check_stop()
+                if not opts.get(job.get("login"), True):
+                    continue  # uploads disabled for this channel
+                # Never write `job` back here: it was read without the lock, and the watcher may have finished it since
+                process_job(cfg, path, progress, retry=args.retry)
+                print()
+            check_stop()
+            maybe_derive(cfg, force=True)  # derive immediately for items with nothing still recording
+            check_stop()
+            maybe_verify(cfg, check_now=True)
+        except Stopped:
+            print("\nStopped")
+            return
     if n := sum(job.get("status") == "attention" for _, job in list_jobs(cfg)):
         print(f"{n} file(s) need attention and were not uploaded (see `twrec status`)")
 

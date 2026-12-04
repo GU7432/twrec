@@ -10,6 +10,7 @@ import json
 import logging
 import shutil
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
@@ -17,6 +18,7 @@ from pathlib import Path
 
 from .config import Config, read_channel_opts
 from .jobs import _derive_queue, is_held, list_jobs, local_files, watcher_pid
+from .stopping import cli_stopping
 from .util import fsize, parse_time, read_jsonl
 
 log = logging.getLogger("twrec")
@@ -132,7 +134,7 @@ def parse_listen(s: str) -> tuple[str, int]:
     return host or "127.0.0.1", int(port)
 
 
-def serve_web(cfg: Config, host: str, port: int) -> None:
+def make_web_server(cfg: Config, host: str, port: int) -> ThreadingHTTPServer:
     api = {"/api/state": web_snapshot, "/api/files": web_files}
 
     class Handler(BaseHTTPRequestHandler):
@@ -163,5 +165,22 @@ def serve_web(cfg: Config, host: str, port: int) -> None:
 
     srv = ThreadingHTTPServer((host, port), Handler)
     srv.daemon_threads = True
+    return srv
+
+
+def serve_web(cfg: Config, host: str, port: int) -> None:
+    srv = make_web_server(cfg, host, port)
     log.info("Status page: http://%s:%d/", host, port)
-    srv.serve_forever()
+    stopped = threading.Event()
+
+    def on_stop():
+        stopped.set()
+        srv.shutdown()
+
+    with cli_stopping(on_stop=on_stop):
+        try:
+            srv.serve_forever()
+        finally:
+            srv.server_close()
+    if stopped.is_set():
+        log.info("Status page stopped")

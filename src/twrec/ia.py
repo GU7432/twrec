@@ -73,8 +73,11 @@ def ia_headers(cfg: Config, meta: dict, size: int) -> dict:
 def file_md5(path: Path) -> str:
     h = hashlib.md5()
     with open(path, "rb") as f:
-        while chunk := f.read(8 << 20):
+        while True:
             check_stop()
+            chunk = f.read(8 << 20)
+            if not chunk:
+                break
             h.update(chunk)
     return h.hexdigest()
 
@@ -87,6 +90,7 @@ def ia_upload(cfg: Config, identifier: str, media: Path, meta: dict, progress, m
     headers["Content-MD5"] = md5  # IA S3 rejects the upload if what it received does not match (as `ia upload --verify`)
     last = ""
     for attempt in range(1, UPLOAD_TRIES + 1):
+        check_stop()
         try:
             with open(media, "rb") as f:
                 r = requests.put(url, data=_Reader(f, size, progress), headers=headers, timeout=(30, 600))
@@ -101,6 +105,7 @@ def ia_upload(cfg: Config, identifier: str, media: Path, meta: dict, progress, m
                     break  # auth/permission/bad-digest errors etc. — retrying right away will not help
         except requests.RequestException as e:
             last = repr(e)
+        check_stop()  # if twrec began stopping during a failed request, give up rather than failing the job
         if attempt == UPLOAD_TRIES:
             break
         wait = 30 * attempt
@@ -170,6 +175,7 @@ def maybe_verify(cfg: Config, check_now: bool = False) -> None:
     once verified, delete the local file after keep_hours (if delete_after_upload)."""
     now = time.time()
     for key, e in _verify_queue(cfg).items():
+        check_stop()
         media = Path(key)
         if not e.get("verified"):
             if not check_now and now < e.get("next_check", 0):
@@ -224,6 +230,7 @@ def maybe_derive(cfg: Config, force: bool = False) -> None:
         return
     busy = {job_identifier(cfg, j) for _, j in list_jobs(cfg) if j.get("status") != "attention"}
     for ident, last in q.items():
+        check_stop()
         if ident in busy or (not force and time.time() - last < cfg.ia_derive_delay):
             continue
         try:
@@ -265,9 +272,11 @@ def process_job(cfg: Config, path: Path, progress, retry: bool = False, on_start
         if media is None:
             return True
         st = media.stat()
+        check_stop()
         if job.get("md5_of") != [media.name, st.st_size, st.st_mtime_ns]:
             job["md5"] = file_md5(media)
             job["md5_of"] = [media.name, st.st_size, st.st_mtime_ns]
+        check_stop()
         before = job["status"]
         job["status"] = "uploading"
         write_json(path, job)
@@ -275,6 +284,7 @@ def process_job(cfg: Config, path: Path, progress, retry: bool = False, on_start
             on_start(job, st.st_size)
         try:
             name, done = pick_remote_name(job, media)
+            check_stop()
             if done:  # e.g. twrec was stopped after the upload, but before it was recorded
                 log.info("Already on IA, not uploading again: %s/%s", job["identifier"], name)
             else:
