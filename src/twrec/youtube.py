@@ -27,8 +27,9 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+from . import util
 from .config import Config, part_vars
-from .util import UploadError, human
+from .util import UploadError, check_stop, human
 
 log = logging.getLogger("twrec")
 
@@ -285,6 +286,7 @@ class _Chunk:
         return self.size
 
     def read(self, n=-1):
+        check_stop()  # twrec is stopping: give up the upload (resumes on the next run)
         n = self.left if n is None or n < 0 else min(n, self.left)
         chunk = self.f.read(min(n, 1 << 20))
         self.left -= len(chunk)
@@ -333,16 +335,19 @@ def upload(cfg: Config, job: dict, state: dict, media: Path, progress, save) -> 
     size, of = st.st_size, [media.name, st.st_size, st.st_mtime_ns]
     sess = state.get("session")
     at = None
+    check_stop()
     if sess and sess.get("of") == of and time.time() - sess.get("created", 0) < SESSION_MAX_AGE:
         try:
             at = query_session(cfg, sess["url"], size)
         except requests.RequestException as e:
+            check_stop()
             raise UploadError(f"could not check the earlier upload: {e!r}") from None
         if isinstance(at, dict):
             return finished(state, save, at, media, resumed=True)
         if at is not None:
             log.info("Resuming YouTube upload of %s at %s of %s", media.name, human(at), human(size))
     if at is None:
+        check_stop()
         url = start_session(cfg, job, media, size)
         state["session"] = {"url": url, "of": of, "created": time.time()}
         save()
@@ -352,6 +357,7 @@ def upload(cfg: Config, job: dict, state: dict, media: Path, progress, save) -> 
     tries, last = 0, ""
     with open(media, "rb") as f:
         while True:
+            check_stop()
             try:
                 f.seek(at)
                 n = min(CHUNK, size - at)
@@ -370,15 +376,17 @@ def upload(cfg: Config, job: dict, state: dict, media: Path, progress, save) -> 
                 continue
             except requests.RequestException as e:
                 last = repr(e)
+            check_stop()  # if twrec began stopping during a failed request, give up rather than failing the job
             tries += 1
             if tries >= UPLOAD_TRIES:
                 raise UploadError(f"YouTube upload failed: {last}")
             wait = 30 * tries
             log.warning("YouTube upload of %s failed (%s), retrying in %ds", media.name, last, wait)
-            time.sleep(wait)
+            util.pause(wait)
             try:
                 result = query_session(cfg, url, size)
             except requests.RequestException as e:
+                check_stop()
                 last = repr(e)
                 continue
             if isinstance(result, dict):

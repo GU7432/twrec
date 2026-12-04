@@ -11,9 +11,10 @@ from urllib.parse import quote
 
 import requests
 
+from . import util
 from .config import Config, read_channel_opts
 from .jobs import _derive_queue, job_identifier, list_jobs, pending_targets
-from .util import human
+from .util import check_stop, human
 
 log = logging.getLogger("twrec")
 
@@ -38,6 +39,7 @@ class _Reader:
         return self.size
 
     def read(self, n=-1):
+        check_stop()  # twrec is stopping: give up the upload (it is done again on the next run)
         chunk = self.f.read(n if n and n > 0 else 1 << 20)
         self.sent += len(chunk)
         self.progress(self.sent, self.size)
@@ -69,7 +71,11 @@ def ia_headers(cfg: Config, meta: dict, size: int) -> dict:
 def file_md5(path: Path) -> str:
     h = hashlib.md5()
     with open(path, "rb") as f:
-        while chunk := f.read(8 << 20):
+        while True:
+            check_stop()
+            chunk = f.read(8 << 20)
+            if not chunk:
+                break
             h.update(chunk)
     return h.hexdigest()
 
@@ -82,6 +88,7 @@ def ia_upload(cfg: Config, identifier: str, media: Path, meta: dict, progress, m
     headers["Content-MD5"] = md5  # IA S3 rejects the upload if what it received does not match (as `ia upload --verify`)
     last = ""
     for attempt in range(1, UPLOAD_TRIES + 1):
+        check_stop()
         try:
             with open(media, "rb") as f:
                 r = requests.put(url, data=_Reader(f, size, progress), headers=headers, timeout=(30, 600))
@@ -96,11 +103,12 @@ def ia_upload(cfg: Config, identifier: str, media: Path, meta: dict, progress, m
                     break  # auth/permission/bad-digest errors etc. — retrying right away will not help
         except requests.RequestException as e:
             last = repr(e)
+        check_stop()  # if twrec began stopping during a failed request, give up rather than failing the job
         if attempt == UPLOAD_TRIES:
             break
         wait = 30 * attempt
         log.warning("Upload of %s failed (%s), retrying in %ds", media.name, last, wait)
-        time.sleep(wait)
+        util.pause(wait)
     raise RuntimeError(last)
 
 
@@ -165,6 +173,7 @@ def maybe_derive(cfg: Config, force: bool = False) -> None:
     busy = {job_identifier(cfg, j) for _, j in list_jobs(cfg)  # still to be uploaded to this item
             if j.get("status") != "attention" and "ia" in pending_targets(j, cfg.channel_targets(j.get("login"), opts))}
     for ident, last in q.items():
+        check_stop()
         if ident in busy or (not force and time.time() - last < cfg.ia_derive_delay):
             continue
         try:
@@ -196,7 +205,9 @@ def problem(cfg: Config) -> str | None:
 
 def upload(cfg: Config, job: dict, state: dict, media: Path, progress, save) -> dict:
     """Upload a job's media file into its item; returns what to keep about the upload."""
+    check_stop()
     name, done = pick_remote_name(job, media, state.get("replace"))
+    check_stop()
     if done:  # e.g. twrec was stopped after the upload, but before it was recorded
         log.info("Already on IA, not uploading again: %s/%s", job["identifier"], name)
     else:

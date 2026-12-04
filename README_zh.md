@@ -6,7 +6,7 @@ Twitch 直播監控錄製，錄完自動上傳 Internet Archive 和／或 YouTub
 
 - 開播檢測：Twitch GQL 批次查詢（做法取自 [biliup](https://github.com/biliup/biliup)），一次最多 30 個頻道
 - 錄製：streamlink（內建 Twitch 廣告過濾），可選擇分段
-- 上傳：直接打 IA S3 API 與 YouTube Data API；每個[上傳目標](#上傳目標與-youtube)分開追蹤，失敗會以指數退避重試，重啟後也會接續上傳
+- 上傳：直接打 IA S3 API 與 YouTube Data API；每個[上傳目標](#上傳目標與-youtube)分開追蹤，失敗會以指數退避重試，還沒傳完的檔案重啟後會再處理（YouTube 會從中斷處續傳；中斷的 IA 上傳會從頭開始，IA 不支援續傳）
 - 依賴：`streamlink`；除非設定 `remux_mp4 = false`，否則也需要 `ffmpeg`（含 `ffprobe`；錄完後無損轉 mp4，沒開上傳的頻道也會轉。確認 mp4 內容完整後才會刪除 `.ts`，否則會標成[需要處理](#轉檔失敗時)）
 
 ## 使用
@@ -16,13 +16,14 @@ uv sync                       # 在本目錄建立 .venv
 uv run twrec init             # 產生 config.toml、channels.txt
 $EDITOR config.toml           # 填入 IA 金鑰：https://archive.org/account/s3.php
 uv run twrec add somechannel https://www.twitch.tv/other
-uv run twrec run              # 前景監控，Ctrl+C 停止（會等 streamlink 收尾）
+uv run twrec run              # 前景監控，按 q 或 Ctrl+C 停止，見[停止](#停止)
 ```
 
 另開一個終端：
 
 ```sh
 uv run twrec status           # 頻道/錄製中/上傳進度/失敗佇列
+uv run twrec stop             # 正常停止執行中的 `twrec run`，見下方
 uv run twrec ls | add | rm    # 管理頻道，執行中的 run 會在下次檢查時套用
 uv run twrec check [頻道…]    # 單次檢查是否開播
 uv run twrec upload [--retry] [--no-ia|--no-youtube]  # 只上傳佇列中的檔案（搭配 run --no-upload）
@@ -33,7 +34,7 @@ uv run twrec delete 頻道 日期|檔名…  # 刪除本機錄製檔，見下方
 uv run twrec resolve 檔案 …   # 處理轉 mp4 失敗的檔案，見下方
 ```
 
-想常駐的話，用 tmux 或 systemd user service 執行 `uv run --project /path/to/twitch-recoder twrec -c /path/to/config.toml run` 即可。
+想常駐的話，用 tmux 或 systemd user service 執行 `uv run --project /path/to/twrec twrec -c /path/to/config.toml run` 即可（能正常停止的 systemd 設定見[停止](#停止)）。
 
 ## 上傳開關
 
@@ -157,7 +158,7 @@ uv run twrec delete somechannel 2026-11-28 -y               # 不詢問直接刪
 - 音訊格式（取樣率、聲道或 AAC profile）中途改變：mp4 只能記錄一種格式，播放時可能音調不對、聲音有空隙。不是 AAC 的音訊無法檢查，也會標成需要處理
 - 缺少 `ffmpeg` 或 `ffprobe`
 
-有問題的 mp4 會刪掉，`.ts` 會保留，而且**不會自動上傳、刪除或重試**，重新啟動或執行 `twrec upload --retry` 也一樣。原因會顯示在 log、`twrec status`、`twrec files` 和狀態網頁。其他檔案不受影響，同一個 item 的 derive 也不會等它。轉檔途中停止 twrec 不算失敗，之後會再試（但第三次被中斷就算失敗）。
+有問題的 mp4 會刪掉，`.ts` 會保留，而且**不會自動上傳、刪除或重試**，重新啟動或執行 `twrec upload --retry` 也一樣。原因會顯示在 log、`twrec status`、`twrec files` 和狀態網頁。其他檔案不受影響，同一個 item 的 derive 也不會等它。轉檔途中停止 twrec 不算失敗，不管停幾次，下次執行都會重新轉檔。只有 ffmpeg 或 ffprobe 被其他程序中斷（例如手動 kill）才會計次，第三次就算失敗。
 
 接著選一種方式處理：
 
@@ -219,6 +220,35 @@ notify_subscribers = false
 - 沒有完成[電話驗證](https://www.youtube.com/verify)的帳號不能上傳超過 15 分鐘的影片。影片最長 12 小時（或 256 GB），直播更長的話請用 `segment`
 - 上傳別人的直播前請確認著作權；Content ID 聲明與警告會算在你的頻道上
 
+## 停止
+
+在 `twrec run` 的終端機按 **q**（跟 ffmpeg 一樣）或 **Ctrl+C**（q 只在終端機前景執行時有效，背景執行或 systemd 底下不行）。在另一個 shell 執行 `twrec stop` 效果相同（跟其他指令一樣，用 `-c` 指到同一份設定）；`kill`（SIGTERM）和關掉終端機（SIGHUP，用 `nohup` 啟動的除外）也一樣。
+
+```sh
+uv run twrec stop              # 正常停止，並顯示進度直到它結束
+uv run twrec stop --now        # 不等 streamlink 收拾（等於按兩次 q／Ctrl+C）
+uv run twrec stop --leftovers  # 停掉之前的 twrec run 留下的 streamlink／ffmpeg（例如被 kill -9 之後）
+```
+
+停止流程：
+
+1. 同時通知所有錄影停止（每個 streamlink 一個 SIGINT）。streamlink 會立刻把檔案關好，然後收拾，這可能要一兩分鐘。twrec 最多等 `stop_timeout`（預設 30 秒），所有頻道一起等，每 5 秒顯示還在等什麼（`twrec stop` 和狀態網頁也看得到）
+2. 超過 `stop_timeout`，或是**第二次**要求停止：再送一次 SIGINT，streamlink 會跳過收拾直接結束；5 秒後還沒結束的直接 kill。不會少錄任何東西，因為第 1 步時檔案就已經關好了
+3. **第三次**要求停止會立刻退出（一樣不會留下 streamlink），錄影檔保留，由下次啟動收尾
+
+之後每個錄影檔照常收尾（改名、編號），由下次的 run 上傳。正在上傳的檔案會中斷（不算一次失敗），下次再接手（YouTube 會從中斷處續傳；IA 會重傳，因 IA 不支援續傳）；正在轉檔的也會下次重做，不計入[需要處理](#轉檔失敗時)的次數。停止後不會留下任何 twrec 的 streamlink、ffmpeg 或 ffprobe。
+
+只有 `kill -9`（或程式崩潰）會讓 streamlink 繼續錄，在它結束前 twrec 不會動那個檔案。`twrec status` 和下次的 `twrec run` 會列出這些行程，`twrec stop --leftovers` 用同樣的方式停掉它們。
+
+用 systemd 的話，讓 twrec 自己處理：
+
+```ini
+[Service]
+ExecStart=/usr/bin/uv run --project /path/to/twrec twrec -c /path/to/config.toml run
+KillMode=mixed        # SIGTERM 只送給 twrec，由它自己停 streamlink 和 ffmpeg
+TimeoutStopSec=90     # 要大於 stop_timeout + 15 秒，超過才由 systemd 全部 kill
+```
+
 ## 狀態網頁
 
 ```sh
@@ -277,6 +307,6 @@ ia upload <直播主>-<YYYY-MM-DD> <檔案.mp4> \
 
 ## 注意
 
-- 用 Ctrl+C、SIGTERM 或關掉終端機（SIGHUP）停止時，twrec 會等錄影收尾；用 `nohup` 啟動時會忽略 SIGHUP。如果 twrec 被強制終止（例如 `kill -9`），streamlink 可能會繼續錄；在它結束前，twrec 不會處理或刪除那個檔案，之後才會接手
+- twrec 怎麼停止、錄影和上傳會怎樣：見[停止](#停止)
 - `<直播主>-<日期>` 這種 item 名稱在 IA 上是全站共用的命名空間。如果別人已經用了同名的 item，上傳會失敗並回傳 403，這時可以在 `identifier` 模板前面加上前綴
 - 上傳別人的直播內容前，請先確認版權與 IA 的使用條款

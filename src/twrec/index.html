@@ -385,7 +385,10 @@ async function tick(){
     let ur=null;if(s.upload&&s.upload.total){ur=rate("u:"+s.upload.file,s.upload.sent,now,10,2)}
     s.targets.forEach(t=>{TLABEL[t.target]=t.label});
     const tg=s.targets.map(t=>t.problem?`<span title="${esc(t.problem)}">${esc(t.label)} waiting</span>`:esc(t.label)).join(", ");
-    $("run").innerHTML=s.running?`<span class="dot on"></span>Watching · ${s.upload_enabled&&s.targets.length?"Uploading to "+tg:s.upload_master?"Uploads off":"Uploads off (upload = false in config.toml)"}`:`<span class="dot"></span>Watcher not running`;
+    const run=$("run");
+    run.classList.toggle("warn",Boolean(s.stopping));
+    run.innerHTML=s.stopping?`<span class="dot" style="background:var(--warn)"></span>Stopping · waiting for ${esc((s.stopping.waiting||[]).join(", ")||"twrec to exit")} (${Math.max(0,Math.round(now-s.stopping.since))} s)`
+      :s.running?`<span class="dot on"></span>Watching · ${s.upload_enabled&&s.targets.length?"Uploading to "+tg:s.upload_master?"Uploads off":"Uploads off (upload = false in config.toml)"}`:`<span class="dot"></span>Watcher not running`;
     $("tgt").innerHTML=s.targets.filter(t=>t.problem).map(t=>`<span class="pill warn" title="Files for ${esc(t.label)} wait until this is fixed"><span class="dot" style="background:var(--warn)"></span>${esc(t.label)}: ${esc(t.problem)}</span>`).join("");
     $("upd").textContent=s.running&&s.last_check_ago!=null?`Last check ${Math.max(0,Math.round(s.last_check_ago))}s ago`:"";
     $("tile-rec").classList.toggle("accent-rec",recs.length>0);

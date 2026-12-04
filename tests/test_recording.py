@@ -130,6 +130,55 @@ def test_stopping_a_session_saves_the_recording(make_cfg, make_session, segments
     assert_stopped_and_saved(cfg, session, done, segments[0])
 
 
+def test_stopping_before_session_starts_spawns_no_segment(make_cfg, make_session, segments):
+    cfg = make_cfg()
+    session, done = make_session(cfg)
+    session.stop()
+    session.run()
+    assert segments == [] and done == [session] and not session.ok
+
+
+def test_stopping_during_segment_rollover_does_not_start_new_segment(make_cfg, make_session, segments):
+    cfg = make_cfg('remux_mp4 = false\nsegment = "1s"')
+    session, done = make_session(cfg)
+
+    def check_during_stop(logins):
+        session.stop()  # shutdown arrives while the live check before the next segment is in flight
+        return {login: STREAM for login in logins}
+
+    session.w.twitch.check = check_during_stop
+    session.run()
+    assert len(segments) == 1
+    assert_stopped_and_saved(cfg, session, done, segments[0])
+
+
+def test_segment_stop_sends_sigint_only_once_concurrently(make_cfg, segments):
+    import threading
+    cfg = make_cfg()
+    seg = twrec.recorder.Segment(cfg, "foo", STREAM, None, 0)
+    sent = []
+    real_poll, real_send = seg.proc.poll, seg.proc.send_signal
+
+    def slow_poll():
+        time.sleep(0.02)
+        return real_poll()
+
+    def track_send(sig):
+        sent.append(sig)
+        real_send(sig)
+
+    seg.proc.poll = slow_poll
+    seg.proc.send_signal = track_send
+    barrier = threading.Barrier(4)
+    threads = [threading.Thread(target=lambda: (barrier.wait(), seg.stop())) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+    seg.finish()
+    assert sent == [signal.SIGINT]
+
+
 def test_streamlink_that_cannot_start_leaves_nothing_behind(make_cfg, make_session, monkeypatch, tmp_path):
     cfg = make_cfg()
     monkeypatch.setattr(twrec.recorder, "streamlink_bin", lambda: str(tmp_path / "missing"))

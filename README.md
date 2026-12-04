@@ -6,7 +6,7 @@ Watch Twitch channels, record them when they go live, and upload the recordings 
 
 - Live detection: batched Twitch GQL queries (approach taken from [biliup](https://github.com/biliup/biliup)), up to 30 channels per request
 - Recording: streamlink (with built-in Twitch ad filtering), optional segmenting
-- Upload: talks to the IA S3 API and the YouTube Data API directly; each [upload target](#upload-targets-and-youtube) is tracked separately, failures retry with exponential backoff and resume after a restart
+- Upload: talks to the IA S3 API and the YouTube Data API directly; each [upload target](#upload-targets-and-youtube) is tracked separately, failures retry with exponential backoff, and files not uploaded yet are picked up again after a restart (YouTube resumes where it left off; an interrupted IA upload starts over, as IA cannot resume one)
 - Dependencies: `streamlink`; `ffmpeg` with `ffprobe` unless `remux_mp4 = false` (lossless remux to mp4 after recording, also for channels with uploads off; the `.ts` is only deleted once the mp4 is known to be complete, otherwise it [needs attention](#when-a-remux-fails))
 
 ## Usage
@@ -16,13 +16,14 @@ uv sync                       # create .venv in this directory
 uv run twrec init             # generate config.toml and channels.txt
 $EDITOR config.toml           # fill in IA keys: https://archive.org/account/s3.php
 uv run twrec add somechannel https://www.twitch.tv/other
-uv run twrec run              # monitor in the foreground; Ctrl+C stops (waits for streamlink to finish)
+uv run twrec run              # monitor in the foreground; q or Ctrl+C stops it, see [Stopping](#stopping)
 ```
 
 In another terminal:
 
 ```sh
 uv run twrec status           # channels / recording / upload progress / failed queue
+uv run twrec stop             # stop the running `twrec run` cleanly, see below
 uv run twrec ls | add | rm    # manage channels; a running `run` picks changes up on its next check
 uv run twrec check [channel…] # one-off live check
 uv run twrec upload [--retry] [--no-ia|--no-youtube]  # only process the upload queue (pairs with run --no-upload)
@@ -33,7 +34,7 @@ uv run twrec delete <channel> <date|file>…  # delete local recordings, see bel
 uv run twrec resolve <file> …  # deal with a failed mp4 remux, see below
 ```
 
-To keep it running, use tmux or a systemd user service running `uv run --project /path/to/twitch-recoder twrec -c /path/to/config.toml run`.
+To keep it running, use tmux or a systemd user service running `uv run --project /path/to/twrec twrec -c /path/to/config.toml run` (see [Stopping](#stopping) for the settings that let it stop cleanly).
 
 ## Upload switches
 
@@ -157,7 +158,7 @@ With `remux_mp4 = true`, a recording needs attention if it could not be remuxed 
 - the audio format (sample rate, channels or AAC profile) changes mid-file: an mp4 can only store one, so it could play at the wrong pitch and with gaps. Audio that is not AAC cannot be checked
 - `ffmpeg` or `ffprobe` is missing
 
-The mp4 is discarded. The `.ts` is kept, and it is **not uploaded, deleted or tried again by itself**, not even after a restart or by `twrec upload --retry`. The reason is in the log, `twrec status`, `twrec files` and on the status page. Other files are not affected, and the item's derive does not wait for this one. Stopping twrec during a remux is not a failure: the remux is tried again later (but the third time it is interrupted counts as a failure).
+The mp4 is discarded. The `.ts` is kept, and it is **not uploaded, deleted or tried again by itself**, not even after a restart or by `twrec upload --retry`. The reason is in the log, `twrec status`, `twrec files` and on the status page. Other files are not affected, and the item's derive does not wait for this one. Stopping twrec during a remux is not a failure: the remux is done again on the next run, however often that happens. Only if ffmpeg or ffprobe is stopped by something else (e.g. killed by hand) does it count: the third time is treated as a failure.
 
 Then choose one:
 
@@ -219,6 +220,35 @@ Limits to know about:
 - An account that is not [phone-verified](https://www.youtube.com/verify) cannot upload videos longer than 15 minutes. Videos can be up to 12 hours (or 256 GB): with longer streams, use `segment`
 - Before uploading other people's streams, check copyright; Content ID claims and strikes go to your channel
 
+## Stopping
+
+Press **q** (like ffmpeg) or **Ctrl+C** in the terminal of `twrec run` (q only while it runs in the foreground of a terminal, not in the background or under systemd). From another shell, `twrec stop` does the same (`-c` points it at the same config, as with every command); so do `kill` (SIGTERM) and closing the terminal (SIGHUP, unless started with `nohup`).
+
+```sh
+uv run twrec stop              # stop cleanly and follow it until it is gone
+uv run twrec stop --now        # do not wait for streamlink to clean up (like pressing q / Ctrl+C twice)
+uv run twrec stop --leftovers  # stop streamlink/ffmpeg left behind by an earlier twrec run (e.g. after kill -9)
+```
+
+What happens:
+
+1. Every recording is told to stop at once (one SIGINT to each streamlink). streamlink closes its file right away, then cleans up, which can take it a minute or two. twrec waits up to `stop_timeout` (default 30 s) for all of them together, and says every 5 s what it is waiting for (so do `twrec stop` and the status page)
+2. After `stop_timeout`, or when asked a **second time**: streamlink gets a second SIGINT, which makes it skip its cleanup; 5 s later, whatever is left is killed. Nothing recorded is lost either way: the file was closed in step 1
+3. A **third** time exits at once (still without leaving streamlink behind). The recordings are kept and finished by the next run
+
+Every recording is then finished as usual (renamed, numbered) and uploaded by the next run. An upload in progress is given up without counting as a failed attempt, and picked up again on the next run (YouTube resumes where it left off; IA starts over, as IA cannot resume an upload); a remux in progress is done again too, without counting towards [needing attention](#when-a-remux-fails). Afterwards no streamlink, ffmpeg or ffprobe of twrec is left running.
+
+Only `kill -9` (or a crash) can leave streamlink running: it then keeps recording, and twrec does not touch that file until it is done. `twrec status` and the next `twrec run` list such processes; `twrec stop --leftovers` stops them the same way.
+
+With systemd, let twrec do this itself:
+
+```ini
+[Service]
+ExecStart=/usr/bin/uv run --project /path/to/twrec twrec -c /path/to/config.toml run
+KillMode=mixed        # SIGTERM goes to twrec only; it stops streamlink and ffmpeg itself
+TimeoutStopSec=90     # more than stop_timeout + 15 s; only then does systemd kill everything
+```
+
 ## Status page
 
 ```sh
@@ -277,6 +307,6 @@ ia upload <streamer>-<YYYY-MM-DD> <file.mp4> \
 
 ## Notes
 
-- When stopped with Ctrl+C, SIGTERM or by closing the terminal (SIGHUP), twrec waits for recordings to finish; started with `nohup`, it ignores SIGHUP. If twrec is killed (e.g. `kill -9`), streamlink may keep recording; until it ends, twrec does not process or delete that file, and picks it up afterwards
+- How twrec stops, and what happens to recordings and uploads: see [Stopping](#stopping)
 - Item names like `<streamer>-<date>` live in a namespace shared across all of IA. If someone else already owns an item with that name, the upload fails with 403; add a prefix to the `identifier` template
 - Before uploading other people's streams, check copyright and IA's terms of use
