@@ -357,3 +357,247 @@ def test_signal_does_not_deadlock_while_lock_is_held(make_cfg, monkeypatch):
     watcher.run()
     assert seen == [True]
     assert len(os.listdir("/proc/self/fd")) == fds_before
+
+
+def test_stop_timeout_zero_does_not_coalesce_sigints(watcher, tmp_path):
+    w = watcher("slow", stop_timeout=0)
+    assert stop(w, signal.SIGTERM) < 3  # 0.3 s grace lets slow streamlink handle the 1st SIGINT before the 2nd
+    assert "Killed streamlink" not in w.output
+    assert_clean(w, tmp_path)
+
+
+def test_twitch_check_stops_between_batches(monkeypatch):
+    import twrec.recorder
+    calls = []
+
+    def post(self, ops):
+        calls.append(len(ops))
+        twrec.util.STOP.set()
+        return [{"data": {"user": None}} for _ in ops]
+
+    monkeypatch.setattr(twrec.recorder.Twitch, "_post", post)
+    tw = twrec.recorder.Twitch(None)
+    with pytest.raises(twrec.util.Stopped):
+        tw.check([f"ch{i}" for i in range(twrec.recorder.GQL_BATCH * 2)])
+    assert len(calls) == 1
+
+
+def test_request_stop_sets_global_stop_immediately(make_cfg):
+    import twrec.recorder
+    w = twrec.recorder.Watcher(make_cfg(), upload=False)
+    assert not twrec.util.STOP.is_set()
+    w.request_stop()
+    assert twrec.util.STOP.is_set() and w.stop_ev.is_set()
+
+
+def test_maybe_verify_stops_between_entries(make_cfg, monkeypatch):
+    cfg = make_cfg()
+    twrec.jobs._verify_queue(cfg, lambda q: q.update({
+        str(cfg.output_dir / "a.ts"): {"identifier": "a", "file": "a.ts", "md5": "0" * 32, "uploaded": 0, "next_check": 0},
+        str(cfg.output_dir / "b.ts"): {"identifier": "b", "file": "b.ts", "md5": "0" * 32, "uploaded": 0, "next_check": 0},
+    }))
+    seen = []
+
+    def remote_md5(ident, name):
+        seen.append(ident)
+        twrec.util.STOP.set()
+        return ""
+
+    monkeypatch.setattr(twrec.ia, "ia_remote_md5", remote_md5)
+    with pytest.raises(twrec.util.Stopped):
+        twrec.ia.maybe_verify(cfg)
+    assert len(seen) == 1
+
+
+def test_maybe_derive_stops_between_items(make_cfg, monkeypatch):
+    cfg = make_cfg(ia="derive_delay = 0")
+    twrec.jobs._derive_queue(cfg, lambda q: q.update({"a": 0, "b": 0}))
+    seen = []
+
+    def post(url, json, headers, timeout):
+        seen.append(json["identifier"])
+        twrec.util.STOP.set()
+        return SimpleNamespace(content=b'{"success": true}', status_code=200, text="", json=lambda: {"success": True})
+
+    monkeypatch.setattr(requests, "post", post)
+    with pytest.raises(twrec.util.Stopped):
+        twrec.ia.maybe_derive(cfg)
+    assert len(seen) == 1
+
+
+def test_process_job_stops_before_remote_check_when_md5_cached(make_cfg, make_job, monkeypatch):
+    cfg = make_cfg()
+    path = make_job(cfg)
+    twrec.jobs.finalize_job(cfg, path, load(path))
+    job = load(path)
+    media = path.parent / job["file"]
+    st = media.stat()
+    job.update(md5="0" * 32, md5_of=[media.name, st.st_size, st.st_mtime_ns])
+    twrec.util.write_json(path, job)
+    called = []
+    monkeypatch.setattr(twrec.ia, "ia_remote_files", lambda ident: called.append(ident) or {})
+    twrec.util.STOP.set()
+    with pytest.raises(twrec.util.Stopped):
+        twrec.ia.process_job(cfg, path, lambda *a: None)
+    assert called == [] and load(path)["status"] == "ready"
+
+
+def test_ia_upload_error_during_stop_raises_stopped(make_cfg, make_job, monkeypatch):
+    cfg = make_cfg()
+    path = make_job(cfg)
+    monkeypatch.setattr(twrec.ia, "ia_remote_files", lambda ident: {})
+
+    def put(url, data, headers, timeout):
+        twrec.util.STOP.set()
+        raise requests.ConnectionError("aborted")
+
+    monkeypatch.setattr(requests, "put", put)
+    with pytest.raises(twrec.util.Stopped):
+        twrec.ia.process_job(cfg, path, lambda *a: None)
+    job = load(path)
+    assert job["status"] == "ready" and job["attempts"] == 0
+
+
+def test_remux_keyboard_interrupt_cleans_up_tmp(make_cfg, make_job, monkeypatch):
+    import shutil
+    cfg = make_cfg("remux_mp4 = true")
+    path = make_job(cfg)
+    src = path.parent / load(path)["file"]
+    tmp = twrec.jobs.remux_tmp(src)
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    def run_interrupt(cmd, **kw):
+        tmp.write_bytes(b"partial")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(twrec.jobs, "run", run_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        twrec.jobs.remux(src)
+    assert not tmp.exists()
+
+
+def test_cli_stopping_terminates_child_on_sigterm():
+    script = """
+import sys, time
+from twrec.stopping import cli_stopping
+from twrec.util import Child, Stopped
+with cli_stopping():
+    with Child([sys.executable, "-c", "import time; time.sleep(30)"]) as p:
+        print(p.pid, flush=True)
+        p.wait()
+"""
+    proc = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
+    child_pid = None
+    try:
+        child_pid = int(proc.stdout.readline())
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=5)
+        assert not twrec.stopping.alive(child_pid)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if child_pid and twrec.stopping.alive(child_pid):
+            os.kill(child_pid, signal.SIGKILL)
+
+
+def test_leftovers_detected_when_output_dir_is_symlink(tmp_path):
+    real_out = tmp_path / "nas_recordings"
+    real_out.mkdir()
+    (tmp_path / "recordings").symlink_to(real_out)
+    (tmp_path / "config.toml").write_text("remux_mp4 = false\nstop_timeout = 1\n")
+    cfg = twrec.config.Config(tmp_path / "config.toml")
+    script = tmp_path / "bin" / "streamlink"
+    script.parent.mkdir()
+    script.write_text(FAKE_STREAMLINK)
+    script.chmod(0o755)
+    out_file = cfg.output_dir / "aaa" / "rec_aaa_1.ts"
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    p = subprocess.Popen([str(script), "--output", str(out_file)],
+                         env={**os.environ, "MODE": "good"}, start_new_session=True)
+    try:
+        deadline = time.monotonic() + 5
+        while not out_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        left = twrec.stopping.leftover_processes(cfg)
+        assert [x["pid"] for x in left] == [p.pid]
+        twrec.stopping.stop_leftovers(cfg)
+        p.wait(timeout=5)
+        assert twrec.stopping.leftover_processes(cfg) == []
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+
+def test_leftover_processes_ignores_running_twrec_cli_child(make_cfg, monkeypatch):
+    cfg = make_cfg()
+    media = str(cfg.output_dir / "foo" / "rec_1.ts")
+    fake_procs = {
+        100: ["/usr/bin/python", "/usr/bin/twrec", "upload"],
+        101: ["/usr/bin/ffmpeg", "-i", media, media + ".part.mp4"],
+        200: ["/usr/bin/python", "-m", "twrec", "resolve", "rec_1"],
+        201: ["/usr/bin/ffprobe", "-i", media],
+        301: ["/usr/bin/ffmpeg", "-i", media, media + ".part.mp4"],  # orphan (ppid=1)
+    }
+    fake_ppids = {101: 100, 201: 200, 301: 1}
+    monkeypatch.setattr(Path, "glob", lambda self, pat: [Path(f"/proc/{p}") for p in fake_procs] if str(self) == "/proc" else [])
+    monkeypatch.setattr(twrec.stopping, "cmdline", lambda pid: fake_procs.get(pid, []))
+    monkeypatch.setattr(twrec.stopping, "ppid", lambda pid: fake_ppids.get(pid))
+    monkeypatch.setattr(twrec.stopping, "watcher_pid", lambda c: None)
+    left = twrec.stopping.leftover_processes(cfg)
+    assert [x["pid"] for x in left] == [301]
+
+
+def test_keys_exits_cleanly_on_eof(monkeypatch):
+    import pty, threading
+    master, slave = pty.openpty()
+    try:
+        keys = twrec.stopping.Keys(lambda: None)
+        keys.fd = slave
+        monkeypatch.setattr(keys, "_foreground", lambda: True)
+        t = threading.Thread(target=keys._run, daemon=True)
+        t.start()
+        os.close(master)
+        master = None
+        t.join(timeout=2)
+        assert not t.is_alive()
+    finally:
+        if master is not None:
+            os.close(master)
+        os.close(slave)
+
+
+def test_serve_web_stops_cleanly_on_sigterm(make_cfg):
+    import socket
+    cfg = make_cfg()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    script = (
+        "import logging, sys; from pathlib import Path; "
+        "logging.basicConfig(level=logging.INFO, format='%(message)s'); "
+        "from twrec.config import Config; from twrec.web import serve_web; "
+        "serve_web(Config(Path(sys.argv[1])), '127.0.0.1', int(sys.argv[2]))"
+    )
+    proc = subprocess.Popen([sys.executable, "-c", script, str(cfg.path), str(port)],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    break
+            except OSError:
+                assert proc.poll() is None, proc.stdout.read()
+                time.sleep(0.05)
+        else:
+            raise AssertionError("web server did not start")
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=5)
+        out = proc.stdout.read()
+        assert proc.returncode == 0 and "Status page stopped" in out
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()

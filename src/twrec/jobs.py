@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .config import Config, name_vars, read_channel_opts
-from .util import STOP, Child, fsync_path, run, try_lock, unlock, write_json
+from .util import STOP, Child, check_stop, fsync_path, run, try_lock, unlock, write_json
 
 log = logging.getLogger("twrec")
 
@@ -363,7 +363,7 @@ def remux(src: Path, lock: int | None = None) -> Path:
         if m := NEW_STREAM_RE.search(r.stderr):  # other warnings are normal, e.g. after a timestamp jump
             raise ValueError(f"ffmpeg left out a stream that starts mid-file: {m[0]}")
         check_remux(src, tmp)
-    except Exception:
+    except (Exception, KeyboardInterrupt):
         tmp.unlink(missing_ok=True)
         raise
     return tmp
@@ -552,7 +552,9 @@ def add_replacement(cfg: Config, src: Path, mp4: Path) -> Path:
     if mp4 == tmp.resolve():
         raise ValueError(f"{mp4.name} is a name that twrec uses itself; rename it first")
     try:
+        check_stop()
         shutil.copyfile(mp4, tmp)
+        check_stop()
         fsync_path(tmp)
         plock = try_lock(cfg.base / ".parts.lock", block=True)
         try:
@@ -560,7 +562,7 @@ def add_replacement(cfg: Config, src: Path, mp4: Path) -> Path:
             tmp.rename(dst)
         finally:
             unlock(plock)
-    except Exception:
+    except (Exception, KeyboardInterrupt):
         tmp.unlink(missing_ok=True)
         raise
     fsync_path(dst.parent)  # before the job points at it

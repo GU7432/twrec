@@ -4,6 +4,7 @@ earlier `twrec run` left behind."""
 from __future__ import annotations
 
 import atexit
+import errno
 import json
 import os
 import select
@@ -13,10 +14,12 @@ import termios
 import threading
 import time
 import tty
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from .config import Config
 from .jobs import watcher_pid
+from .util import STOP, stop_children
 
 # ───────────────────────── Finding `twrec run` ─────────────────────────
 
@@ -91,16 +94,17 @@ def stop_watcher(cfg: Config, now: bool = False) -> None:
             return
     print(f"Stopping twrec run (pid {pid}){' now' if now else ''}; Ctrl+C here only stops watching it")
     shown, last = None, 0.0
-    deadline = time.time() + cfg.stop_timeout + 60
+    deadline = time.monotonic() + cfg.stop_timeout + 60
     try:
         while watcher_pid(cfg):
             stopping = read_state(cfg).get("stopping")
             # Whenever what it waits for changes, and every 5 s
             key = stopping and (tuple(stopping.get("waiting") or ()), stopping.get("phase"))
-            if stopping and (key != shown or time.time() - last >= 5):
+            now_m = time.monotonic()
+            if stopping and (key != shown or now_m - last >= 5):
                 print(f"  {describe_stopping(stopping)}")
-                shown, last = key, time.time()
-            if time.time() > deadline:
+                shown, last = key, now_m
+            if now_m > deadline:
                 sys.exit(f"twrec run is still running after {int(cfg.stop_timeout + 60)} s; "
                          f"try `twrec stop --now`, or `kill -9 {pid}` (recordings are then kept as they are)")
             time.sleep(0.5)
@@ -120,10 +124,19 @@ def ppid(pid: int) -> int | None:
         return None
 
 
+def _is_twrec_cmd(args: list[str]) -> bool:
+    """Whether args is a running `twrec` CLI invocation (e.g. `twrec upload`, `twrec resolve`)."""
+    if not args:
+        return False
+    if any(Path(a).name == "twrec" for a in args[:2]):
+        return True
+    return any(a == "-m" and b in ("twrec", "twrec.cli") for a, b in zip(args, args[1:]))
+
+
 def leftover_processes(cfg: Config) -> list[dict]:
-    """streamlink, ffmpeg and ffprobe processes working on a file in output_dir whose `twrec run` is gone
+    """streamlink, ffmpeg and ffprobe processes working on a file in output_dir whose `twrec` is gone
     (e.g. it was killed with kill -9). Linux only; empty elsewhere."""
-    out = str(cfg.output_dir.resolve()) + os.sep
+    outs = {os.path.abspath(cfg.output_dir) + os.sep, str(cfg.output_dir.resolve()) + os.sep}
     watcher = watcher_pid(cfg)
     found = []
     for d in Path("/proc").glob("[0-9]*"):
@@ -133,11 +146,15 @@ def leftover_processes(cfg: Config) -> list[dict]:
             continue
         names = [Path(a).name for a in args[:2]]
         kind = next((k for k in ("streamlink", "ffmpeg", "ffprobe") if k in names), None)
-        files = [a for a in args if a.startswith(out)]
+        files = [a for a in args if any(a.startswith(o) for o in outs)]
         if not kind or not files:
             continue
-        if watcher and watcher > 0 and ppid(pid) == watcher:
-            continue  # belongs to the running twrec run
+        parent = ppid(pid)
+        if parent is not None:
+            if watcher and watcher > 0 and (parent == watcher or ppid(parent) == watcher):
+                continue  # belongs to the running twrec run (or a child of its streamlink)
+            if _is_twrec_cmd(cmdline(parent)):
+                continue  # belongs to another running twrec command (e.g. `twrec upload` / `twrec resolve`)
         found.append({"pid": pid, "kind": kind, "file": Path(files[0]).name})
     return found
 
@@ -183,13 +200,72 @@ def stop_leftovers(cfg: Config) -> None:
             except ProcessLookupError:
                 pass
         print(f"Sent {signal.Signals(sig).name} to {', '.join(map(str, pids))}")
-        deadline = time.time() + wait
-        while time.time() < deadline and any(alive(p) for p in pids):
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline and any(alive(p) for p in pids):
             time.sleep(0.2)
     still = [p["pid"] for p in left if alive(p["pid"])]
     if still:
         sys.exit(f"Still running: {', '.join(map(str, still))}")
     print("Stopped. Their files are kept; the next twrec run finishes and uploads them as usual")
+
+
+# ───────────────────────── CLI signal handling ─────────────────────────
+
+
+@contextmanager
+def cli_stopping(on_stop=None):
+    """Handle SIGINT and SIGTERM cleanly in CLI commands without deadlocking in a signal handler.
+    First signal: call on_stop (or set STOP and SIGTERM Child processes).
+    Second signal: SIGKILL any Child processes and exit at once."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    r_fd, w_fd = os.pipe()
+    os.set_blocking(w_fd, False)
+    stops = 0
+
+    def on_sig(*_):
+        with suppress(OSError):
+            os.write(w_fd, b"\x01")
+
+    def loop():
+        nonlocal stops
+        try:
+            while True:
+                try:
+                    data = os.read(r_fd, 64)
+                except OSError:
+                    break
+                if not data:
+                    break
+                for _ in data:
+                    stops += 1
+                    if stops == 1:
+                        if on_stop:
+                            on_stop()
+                        else:
+                            STOP.set()
+                            stop_children(signal.SIGTERM)
+                    else:
+                        stop_children(signal.SIGKILL)
+                        os.write(2, b"\nStopped\n")
+                        os._exit(130)
+        finally:
+            with suppress(OSError):
+                os.close(r_fd)
+
+    t = threading.Thread(target=loop, daemon=True, name="cli-stopper")
+    t.start()
+    prev = {sig: signal.signal(sig, on_sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for sig, h in prev.items():
+            if h is not None:
+                signal.signal(sig, h)
+        with suppress(OSError):
+            os.close(w_fd)
+        t.join(timeout=1)
 
 
 # ───────────────────────── The q key ─────────────────────────
@@ -205,6 +281,7 @@ class Keys:
         self.fd = None
         self.saved = None
         self.done = threading.Event()
+        self._lock = threading.Lock()
 
     def start(self) -> bool:
         try:
@@ -230,18 +307,29 @@ class Keys:
                 if not self._foreground():
                     time.sleep(0.5)
                     continue
-                if termios.tcgetattr(self.fd)[3] & termios.ICANON:  # again after Ctrl+Z and fg
-                    tty.setcbreak(self.fd, termios.TCSANOW)  # one key at a time, no echo; Ctrl+C still works
+                with self._lock:
+                    if self.done.is_set():
+                        return
+                    if termios.tcgetattr(self.fd)[3] & termios.ICANON:  # again after Ctrl+Z and fg
+                        tty.setcbreak(self.fd, termios.TCSANOW)  # one key at a time, no echo; Ctrl+C still works
                 ready, _, _ = select.select([self.fd], [], [], 0.5)
-                if ready and os.read(self.fd, 1).lower() == b"q":
-                    self.on_q()
-            except (OSError, termios.error):
+                if ready:
+                    ch = os.read(self.fd, 1)
+                    if not ch:  # EOF (e.g. pty closed while running under nohup)
+                        return
+                    if ch.lower() == b"q":
+                        self.on_q()
+            except (OSError, termios.error) as e:
+                err = e.errno if isinstance(e, OSError) else (e.args[0] if e.args else None)
+                if err in (errno.EIO, errno.EBADF):
+                    return
                 time.sleep(0.5)
 
     def restore(self) -> None:
-        self.done.set()
-        if self.saved is not None and self._foreground():
-            try:
-                termios.tcsetattr(self.fd, termios.TCSANOW, self.saved)
-            except (OSError, termios.error):
-                pass
+        with self._lock:
+            self.done.set()
+            if self.saved is not None and self._foreground():
+                try:
+                    termios.tcsetattr(self.fd, termios.TCSANOW, self.saved)
+                except (OSError, termios.error):
+                    pass

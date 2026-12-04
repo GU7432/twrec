@@ -21,8 +21,8 @@ from .config import Config, read_channel_opts
 from .ia import ia_ready, maybe_derive, maybe_verify, process_job
 from .jobs import finalize_job, job_identifier, list_jobs, lock_path, remux_only, reset_interrupted
 from .stopping import Keys, describe_leftover, leftover_processes
-from .util import STOP, Stopped, hms, human, parse_time, running_children, stop_children, try_lock, unlock, write_json
-from .web import parse_listen, serve_web
+from .util import STOP, Stopped, check_stop, hms, human, parse_time, running_children, stop_children, try_lock, unlock, write_json
+from .web import make_web_server, parse_listen
 
 log = logging.getLogger("twrec")
 
@@ -46,6 +46,7 @@ class Twitch:
 
     def _post(self, ops: list) -> list:
         while True:
+            check_stop()
             h = {"Client-ID": CLIENT_ID, "Content-Type": "text/plain;charset=UTF-8"}
             if self.auth_token:
                 h["Authorization"] = f"OAuth {self.auth_token}"
@@ -70,6 +71,7 @@ class Twitch:
         """Return {login: stream info, or None if offline}."""
         result: dict[str, dict | None] = {}
         for i in range(0, len(logins), GQL_BATCH):
+            check_stop()
             chunk = logins[i : i + GQL_BATCH]
             ops = [{"query": STREAM_QUERY, "variables": {"login": l}} for l in chunk]
             for login, resp in zip(chunk, self._post(ops)):
@@ -400,13 +402,16 @@ class Watcher:
         with self._stops_lock:
             if now:
                 self.stops = max(self.stops, 2)
+                STOP.set()
                 self.stop_ev.set()
                 self.now_ev.set()
             else:
                 self.stops += 1
                 if self.stops == 1:
+                    STOP.set()
                     self.stop_ev.set()
                 elif self.stops == 2:
+                    STOP.set()
                     self.now_ev.set()
                 else:
                     self._exit_at_once()
@@ -445,6 +450,8 @@ class Watcher:
             return
         try:
             live = self.twitch.check(channels)
+        except Stopped:
+            return
         except Exception as e:
             log.warning("Live check failed: %s", e)
             return
@@ -527,6 +534,8 @@ class Watcher:
             if self.upload and not self.stop_ev.is_set():
                 try:
                     maybe_derive(self.cfg)
+                except Stopped:
+                    raise
                 except Exception:
                     log.exception("Error while checking the derive queue")
                 try:
@@ -597,9 +606,12 @@ class Watcher:
         stop_thread = threading.Thread(target=self._stop_loop, args=(r_fd,), daemon=True, name="stopper")
         stop_thread.start()
         prev_sigs = {}
+        web_srv = None
         try:
             if listen:
-                threading.Thread(target=serve_web, args=(cfg, *listen), daemon=True,
+                web_srv = make_web_server(cfg, *listen)
+                log.info("Status page: http://%s:%d/", *listen)
+                threading.Thread(target=web_srv.serve_forever, daemon=True,
                                  name="web").start()
             for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGUSR1):  # SIGHUP: the terminal was closed
                 if sig == signal.SIGHUP and signal.getsignal(sig) == signal.SIG_IGN:
@@ -630,6 +642,9 @@ class Watcher:
             try:
                 self._shutdown()
             finally:
+                if web_srv is not None:
+                    web_srv.shutdown()
+                    web_srv.server_close()
                 cfg.state_file.unlink(missing_ok=True)
                 if self.keys:
                     self.keys.restore()
@@ -675,16 +690,20 @@ class Watcher:
         for r in recs:
             r.stop()
         stop_children()
-        start = last_log = time.time()
+        wall_start = time.time()
+        start = last_log = time.monotonic()
         phase, phase_at = "clean", start
         waiting = self._waiting(recs)
         while waiting:
-            now = time.time()
+            now = time.monotonic()
+            elapsed = now - start
             active_segs = [seg for r in recs for seg in list(r.active) if seg.running()]
-            # If stopping now right away (e.g. `twrec stop --now`), wait briefly so streamlink handles
-            # the first SIGINT (closing its file) before the second one arrives (and is not coalesced).
-            now_ready = self.now_ev.is_set() and (not active_segs or now - start >= 0.3)
-            if phase == "clean" and (now_ready or now - start >= cfg.stop_timeout):
+            # If stopping now right away (e.g. `twrec stop --now` or stop_timeout = 0), wait briefly
+            # so streamlink handles the first SIGINT (closing its file) before the second one arrives
+            # (and is not coalesced).
+            grace = 0.3 if active_segs else 0.0
+            want_now = self.now_ev.is_set() or elapsed >= cfg.stop_timeout
+            if phase == "clean" and want_now and elapsed >= grace:
                 phase, phase_at = "now", now
                 log.warning("Stopping now (%s): %s", "asked to" if self.now_ev.is_set() else
                             f"still busy after {cfg.stop_timeout} s", ", ".join(waiting))
@@ -703,13 +722,13 @@ class Watcher:
                 log.error("Not waiting any longer for: %s", ", ".join(waiting))  # e.g. an upload stuck in a request
                 break
             elif now - last_log >= 5:
-                log.info("Waiting for %s (%d s)", ", ".join(waiting), now - start)
+                log.info("Waiting for %s (%d s)", ", ".join(waiting), elapsed)
                 last_log = now
             try:
-                self.write_state({"since": start, "waiting": waiting, "phase": phase})
+                self.write_state({"since": wall_start, "waiting": waiting, "phase": phase})
             except Exception:
                 pass
-            self.wake_ev.wait(0.1 if phase == "clean" and self.now_ev.is_set() else 0.5)
+            self.wake_ev.wait(0.1 if phase == "clean" and want_now else 0.5)
             self.wake_ev.clear()
             waiting = self._waiting(recs)
-        log.info("Stopped in %d s. Files not yet uploaded will be uploaded on the next run.", time.time() - start)
+        log.info("Stopped in %d s. Files not yet uploaded will be uploaded on the next run.", time.monotonic() - start)
