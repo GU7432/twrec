@@ -37,8 +37,16 @@ from .jobs import (
     watcher_pid,
 )
 from .recorder import Twitch, Watcher
+from .stopping import (
+    cli_stopping,
+    describe_leftover,
+    describe_stopping,
+    leftover_processes,
+    stop_leftovers,
+    stop_watcher,
+)
 from .upload import housekeeping, process_job, ready_targets, target_problem
-from .util import hms, human
+from .util import Stopped, check_stop, hms, human
 from .web import parse_listen, serve_web
 
 
@@ -211,11 +219,14 @@ def cmd_resolve(args) -> None:
     if len(found) > 1:
         sys.exit("Several files match, give the path instead:\n" + "\n".join(f"  {e['path']}" for e in found))
     ts = found[0]["path"]
-    try:
-        media = resolve_job(cfg, found[0]["job_path"], mp4=Path(args.use) if args.use else None,
-                            upload_ts=args.upload_ts)
-    except (OSError, ValueError, LookupError, Interrupted) as e:
-        sys.exit(f"{ts.name}: {e}")
+    with cli_stopping():
+        try:
+            media = resolve_job(cfg, found[0]["job_path"], mp4=Path(args.use) if args.use else None,
+                                upload_ts=args.upload_ts)
+        except Stopped:
+            sys.exit("Stopped")
+        except (OSError, ValueError, LookupError, Interrupted) as e:
+            sys.exit(f"{ts.name}: {e}")
     print(f"Resolved: {media.name} is uploaded as usual if uploads are on (by `twrec run` or `twrec upload`)")
     if args.use and ts.exists():
         print(f"The original is kept; delete it yourself once the mp4 is fine: {ts}")
@@ -291,7 +302,9 @@ def cmd_status(args) -> None:
             state = json.loads(cfg.state_file.read_text())
         except (OSError, ValueError):
             pass
-    if pid:
+    if pid and state.get("stopping"):
+        print(f"Watcher: stopping (pid {pid}): {describe_stopping(state['stopping'])}")
+    elif pid:
         ago = time.time() - state.get("last_check", time.time())
         on = state.get("targets", ["ia"] if state.get("upload_enabled") else [])  # older state.json: IA only
         print(f"Watcher: running (pid {pid}), last check {int(ago)}s ago, "
@@ -302,6 +315,8 @@ def cmd_status(args) -> None:
     for t in cfg.targets:
         if why := target_problem(cfg, t):
             print(f"{TARGET_LABELS[t]} uploads waiting: {why}")
+    if left := leftover_processes(cfg):
+        print("\n".join(describe_leftover(p) for p in left) + "\n  Stop them with `twrec stop --leftovers`")
     print()
     opts = read_channel_opts(cfg.channels_file)
     chans = state.get("channels") or {c: {} for c in opts}
@@ -367,6 +382,14 @@ def cmd_status(args) -> None:
         print(f"  ‖ {j['file']}  (uploads off for {j.get('login')})")
 
 
+def cmd_stop(args) -> None:
+    cfg = Config(Path(args.config))
+    if args.leftovers:
+        stop_leftovers(cfg)
+    else:
+        stop_watcher(cfg, now=args.now)
+
+
 def cmd_upload(args) -> None:
     """Upload pending files without watching (pairs with `run --no-upload`)."""
     cfg = Config(Path(args.config))
@@ -386,11 +409,18 @@ def cmd_upload(args) -> None:
         print(f"{job['file']} → {TARGET_LABELS[target]}")
 
     opts = read_channel_opts(cfg.channels_file)
-    for path, job in list_jobs(cfg):
-        # Never write `job` back here: it was read without the lock, and the watcher may have finished it since
-        if process_job(cfg, path, progress, retry=args.retry, on_start=on_start, only=only, opts=opts):
-            print()
-    housekeeping(cfg, force=True)  # derive now for items with nothing left to upload, and verify
+    with cli_stopping():
+        try:
+            for path, job in list_jobs(cfg):
+                check_stop()
+                # Never write `job` back here: it was read without the lock, and the watcher may have finished it since
+                if process_job(cfg, path, progress, retry=args.retry, on_start=on_start, only=only, opts=opts):
+                    print()
+            check_stop()
+            housekeeping(cfg, force=True)  # derive now for items with nothing left to upload, and verify
+        except Stopped:
+            print("\nStopped")
+            return
     if n := sum(job.get("status") == "attention" for _, job in list_jobs(cfg)):
         print(f"{n} file(s) need attention and were not uploaded (see `twrec status`)")
 
@@ -401,7 +431,7 @@ def main() -> None:
     p.add_argument("-v", "--verbose", action="store_true")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init", help="create config.toml and channels.txt").set_defaults(fn=cmd_init)
-    r = sub.add_parser("run", help="watch and record (foreground; Ctrl+C to stop)")
+    r = sub.add_parser("run", help="watch and record (foreground; stop with q, Ctrl+C or `twrec stop`)")
     r.add_argument("--no-upload", action="store_true", help="record only, do not upload (master switch for this run)")
     for t in TARGETS:
         r.add_argument(f"--no-{t}", action="store_true", help=f"do not upload to {TARGET_LABELS[t]} in this run")
@@ -409,6 +439,12 @@ def main() -> None:
     r.set_defaults(fn=lambda a: Watcher(Config(Path(a.config)), not a.no_upload,
                                         skip=[t for t in TARGETS if getattr(a, f"no_{t}")]).run(a.web))
     sub.add_parser("status", help="show watcher/recording/upload status").set_defaults(fn=cmd_status)
+    st = sub.add_parser("stop", help="stop the running `twrec run` cleanly (like Ctrl+C or q in its terminal)")
+    how = st.add_mutually_exclusive_group()
+    how.add_argument("--now", action="store_true", help="do not wait for streamlink to clean up (like pressing Ctrl+C twice)")
+    how.add_argument("--leftovers", action="store_true",
+                     help="stop streamlink/ffmpeg processes left behind by an earlier twrec run (e.g. after kill -9)")
+    st.set_defaults(fn=cmd_stop)
     a = sub.add_parser("add", help="add channels")
     a.add_argument("channels", nargs="+")
     a.add_argument("--no-upload", action="store_true", help="master switch off: record only, keep the files")

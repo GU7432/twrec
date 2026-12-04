@@ -22,7 +22,7 @@ from .jobs import (
     prepare_job,
 )
 from .ia import file_md5
-from .util import try_lock, unlock, write_json
+from .util import Stopped, check_stop, try_lock, unlock, write_json
 
 log = logging.getLogger("twrec")
 
@@ -104,9 +104,11 @@ def process_job(cfg: Config, path: Path, progress, retry: bool = False, on_start
         if media is None:
             return True
         st = media.stat()
+        check_stop()
         if job.get("md5_of") != [media.name, st.st_size, st.st_mtime_ns]:
             job["md5"] = file_md5(media)
             job["md5_of"] = [media.name, st.st_size, st.st_mtime_ns]
+        check_stop()
         for t in due:
             upload_to(cfg, path, job, t, media, st.st_size, progress, on_start)
         if active and not pending_targets(job, active):
@@ -119,7 +121,10 @@ def process_job(cfg: Config, path: Path, progress, retry: bool = False, on_start
 
 def upload_to(cfg: Config, path: Path, job: dict, target: str, media: Path, size: int, progress, on_start) -> bool:
     """Upload a prepared job to one target, with the job's lock held. Returns whether it worked."""
+    check_stop()
     state = job["targets"].setdefault(target, {})
+    before_state = state.get("status")
+    before_job = job["status"]
     state["status"] = job["status"] = "uploading"
     write_json(path, job)
     if on_start:
@@ -127,6 +132,17 @@ def upload_to(cfg: Config, path: Path, job: dict, target: str, media: Path, size
     label = TARGET_LABELS[target]
     try:
         info = IMPL[target].upload(cfg, job, state, media, progress, lambda: write_json(path, job))
+    except Stopped:  # twrec is stopping: not a failure, and it is uploaded again on the next run
+        if before_state is None:
+            state.pop("status", None)
+            if not state:
+                job["targets"].pop(target, None)
+        else:
+            state["status"] = before_state
+        job["status"] = before_job
+        write_json(path, job)
+        log.info("%s upload of %s stopped; it starts again on the next run", label, media.name)
+        raise
     except Exception as e:
         state["attempts"] = state.get("attempts", 0) + 1
         delay = min(6 * 3600, 300 * 2 ** (state["attempts"] - 1))
@@ -203,8 +219,10 @@ def maybe_verify(cfg: Config, check_now: bool = False) -> None:
     (if delete_after_upload)."""
     now = time.time()
     for key, e in _verify_queue(cfg).items():
+        check_stop()
         media = Path(key)
         for t, v in list(e["targets"].items()):
+            check_stop()
             if v.get("verified") or v.get("problem") or t not in IMPL:
                 continue
             if not check_now and now < v.get("next_check", 0):
@@ -257,11 +275,17 @@ def maybe_delete(cfg: Config, key: str, e: dict, now: float) -> None:
 def housekeeping(cfg: Config, force: bool = False) -> None:
     """What targets do besides uploading (IA: derives), and verification; errors are logged."""
     for t in cfg.targets:
+        check_stop()
         try:
             IMPL[t].housekeeping(cfg, force=force)
+        except Stopped:
+            raise
         except Exception:
             log.exception("Error in %s housekeeping", TARGET_LABELS[t])
+    check_stop()
     try:
         maybe_verify(cfg, check_now=force)
+    except Stopped:
+        raise
     except Exception:
         log.exception("Error while checking the verify queue")
