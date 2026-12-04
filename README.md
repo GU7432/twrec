@@ -6,7 +6,7 @@ Watch Twitch channels, record them when they go live, and upload the recordings 
 
 - Live detection: batched Twitch GQL queries (approach taken from [biliup](https://github.com/biliup/biliup)), up to 30 channels per request
 - Recording: streamlink (with built-in Twitch ad filtering), optional segmenting
-- Upload: talks to the IA S3 API directly; failures retry with exponential backoff and resume after a restart
+- Upload: talks to the IA S3 API directly; failures retry with exponential backoff; files not uploaded yet are picked up again after a restart (an interrupted upload starts over, as IA cannot resume one)
 - Dependencies: `streamlink`; `ffmpeg` with `ffprobe` unless `remux_mp4 = false` (lossless remux to mp4 after recording, also for channels with uploads off; the `.ts` is only deleted once the mp4 is known to be complete, otherwise it [needs attention](#when-a-remux-fails))
 
 ## Usage
@@ -33,7 +33,7 @@ uv run twrec delete <channel> <date|file>…  # delete local recordings, see bel
 uv run twrec resolve <file> …  # deal with a failed mp4 remux, see below
 ```
 
-To keep it running, use tmux or a systemd user service running `uv run --project /path/to/twitch-recoder twrec -c /path/to/config.toml run`.
+To keep it running, use tmux or a systemd user service running `uv run --project /path/to/twrec twrec -c /path/to/config.toml run` (see [Stopping](#stopping) for the settings that let it stop cleanly).
 
 ## Per-channel upload switch
 
@@ -138,7 +138,7 @@ With `remux_mp4 = true`, a recording needs attention if it could not be remuxed 
 - the audio format (sample rate, channels or AAC profile) changes mid-file: an mp4 can only store one, so it could play at the wrong pitch and with gaps. Audio that is not AAC cannot be checked
 - `ffmpeg` or `ffprobe` is missing
 
-The mp4 is discarded. The `.ts` is kept, and it is **not uploaded, deleted or tried again by itself**, not even after a restart or by `twrec upload --retry`. The reason is in the log, `twrec status`, `twrec files` and on the status page. Other files are not affected, and the item's derive does not wait for this one. Stopping twrec during a remux is not a failure: the remux is tried again later (but the third time it is interrupted counts as a failure).
+The mp4 is discarded. The `.ts` is kept, and it is **not uploaded, deleted or tried again by itself**, not even after a restart or by `twrec upload --retry`. The reason is in the log, `twrec status`, `twrec files` and on the status page. Other files are not affected, and the item's derive does not wait for this one. Stopping twrec during a remux is not a failure: the remux is done again on the next run, however often that happens. Only if ffmpeg or ffprobe is stopped by something else (e.g. killed by hand) does it count: the third time is treated as a failure.
 
 Then choose one:
 
@@ -156,7 +156,7 @@ uv run twrec resolve somechannel-2026-11-28 --upload-ts        # upload the .ts 
 
 ## Stopping
 
-Press **q** (like ffmpeg) or **Ctrl+C** in the terminal of `twrec run`. From another shell, `twrec stop` does the same (`-c` points it at the same config, as with every command); so do `kill` (SIGTERM) and closing the terminal (SIGHUP, unless started with `nohup`).
+Press **q** (like ffmpeg) or **Ctrl+C** in the terminal of `twrec run` (q only while it runs in the foreground of a terminal, not in the background or under systemd). From another shell, `twrec stop` does the same (`-c` points it at the same config, as with every command); so do `kill` (SIGTERM) and closing the terminal (SIGHUP, unless started with `nohup`).
 
 ```sh
 uv run twrec stop              # stop cleanly and follow it until it is gone
