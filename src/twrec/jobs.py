@@ -205,8 +205,11 @@ MAX_INTERRUPTED = 3  # then it is treated as a failure, so that it cannot go on 
 
 def check_exit(tool: str, returncode: int, stderr: str = "") -> None:
     """Raise Interrupted or ValueError unless the tool succeeded. Ctrl+C and systemd send their signal
-    to every process of twrec; on SIGINT and SIGTERM, ffmpeg exits with 255."""
-    if returncode in (255, -signal.SIGINT, -signal.SIGTERM, -signal.SIGHUP):
+    to every process of twrec; on SIGINT and SIGTERM, ffmpeg exits with 255. When twrec itself is
+    stopping now, it may SIGKILL ffmpeg/ffprobe."""
+    if returncode in (255, -signal.SIGINT, -signal.SIGTERM, -signal.SIGHUP) or (
+        returncode == -signal.SIGKILL and STOP.is_set()
+    ):
         raise Interrupted(f"{tool} was stopped")
     if returncode != 0:
         raise ValueError(f"{tool} failed ({returncode}): {stderr.strip()[-300:]}")

@@ -80,10 +80,15 @@ def stop_watcher(cfg: Config, now: bool = False) -> None:
                  "stop it in its terminal, or with kill")
     if not is_watcher(cfg, pid):
         sys.exit(f"PID {pid} does not look like the twrec run of {cfg.path}; not stopping it")
-    os.kill(pid, signal.SIGTERM)
-    if now:  # a second stop request: do not wait for streamlink to clean up
-        time.sleep(0.3)
-        os.kill(pid, signal.SIGTERM)
+    state = read_state(cfg)
+    already = state.get("pid") == pid and state.get("stopping")
+    if now or not already:
+        try:
+            # SIGUSR1 requests "stop now" idempotently, without ever escalating to an immediate exit
+            os.kill(pid, signal.SIGUSR1 if now else signal.SIGTERM)
+        except ProcessLookupError:
+            print("Stopped")
+            return
     print(f"Stopping twrec run (pid {pid}){' now' if now else ''}; Ctrl+C here only stops watching it")
     shown, last = None, 0.0
     deadline = time.time() + cfg.stop_timeout + 60
