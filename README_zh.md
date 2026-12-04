@@ -32,6 +32,8 @@ uv run twrec auth [youtube]   # 查看哪些上傳目標可用／授權 YouTube
 uv run twrec files [頻道…]    # 列出本機所有錄製檔與狀態，見下方
 uv run twrec delete 頻道 日期|檔名…  # 刪除本機錄製檔，見下方
 uv run twrec resolve 檔案 …   # 處理轉 mp4 失敗的檔案，見下方
+uv run twrec web [8787] [--control]  # 啟動狀態網頁（可選擇開啟操作模式）
+uv run twrec web-token [--rotate]    # 顯示或重新產生網頁操作 token
 ```
 
 想常駐的話，用 tmux 或 systemd user service 執行 `uv run --project /path/to/twrec twrec -c /path/to/config.toml run` 即可（能正常停止的 systemd 設定見[停止](#停止)）。
@@ -76,7 +78,7 @@ other no-upload no-youtube    # 只錄、留在本機；之後打開總開關時
 - **`config.toml` 關閉某個目標**：同上，套用到所有頻道
 - **單次執行關閉某個目標**（`run --no-ia`）則不同：檔案會為它保留（跟總開關一樣），之後的 run 或 `twrec upload` 會補傳。`twrec upload --no-ia`／`--no-youtube` 也一樣
 - 執行中的 run 會立即套用 `channels.txt` 的變更；正在上傳的檔案會傳完。改 `config.toml` 要重新啟動
-- 狀態網頁只顯示開關狀態（頻道旁的「Upload off」「YouTube off」），要切換請用 CLI 或改 `channels.txt`
+- 狀態網頁預設只顯示開關狀態（頻道旁的「Upload off」「YouTube off」）；開啟[操作模式](#狀態網頁)後也可以直接在網頁上切換
 
 ## 之後再上傳沒上傳的檔案
 
@@ -252,21 +254,36 @@ TimeoutStopSec=90     # 要大於 stop_timeout + 15 秒，超過才由 systemd �
 ## 狀態網頁
 
 ```sh
-uv run twrec run --web 8787   # 監控時順便開網頁（只聽 127.0.0.1）
-uv run twrec web 8787         # 或分開跑，唯讀，不影響錄製
+uv run twrec run --web 8787             # 監控時順便開網頁（預設唯讀、只聽 127.0.0.1）
+uv run twrec web 8787                   # 或分開跑，預設唯讀
+uv run twrec web 8787 --control         # 開啟操作模式（需要登入）
+uv run twrec run --web 8787 --control   # 監控 + 操作模式
+uv run twrec web-token [--rotate]       # 顯示或重新產生操作 token
 ```
 
-可以看到：正在錄哪些頻道、已錄時長、開播時長、各頻道寫入速度與碼率、整機網路上下行、磁碟剩餘空間、IA 上傳進度與速度、上傳佇列與失敗原因、哪些頻道關閉上傳，還有歷史紀錄（`history.jsonl`，每個錄完的檔案一筆）。頁面每 2 秒更新一次。
+可以看到：正在錄哪些頻道、已錄時長、開播時長、各頻道寫入速度與碼率、整機網路上下行、磁碟剩餘空間、上傳進度與速度、上傳佇列與失敗原因、哪些頻道關閉上傳，還有歷史紀錄（`history.jsonl`，每個錄完的檔案一筆）。頁面每 2 秒更新一次。
 
-「Files on disk」會依頻道分組列出本機所有錄製檔，日期、大小、狀態與 item 都和 `twrec files` 相同（狀態說明見上方表格）。可以用頻道和日期範圍篩選；上傳失敗的檔案還會顯示原因和多久後重試。這份清單每 10 秒更新一次。這裡只能看，不能從網頁下載、播放或刪除檔案；要刪除請用 `twrec delete`。
+「Files on disk」會依頻道分組列出本機所有錄製檔，日期、大小、狀態與 item 都和 `twrec files` 相同（狀態說明見上方表格）。可以用頻道和日期範圍篩選；上傳失敗的檔案還會顯示原因和多久後重試。這份清單每 10 秒更新一次。網頁永遠不提供下載或播放錄製檔。
 
-預設只聽 `127.0.0.1`，只有本機能開。要讓同一個區網的手機或電腦看，改成監聽所有介面：
+### 操作模式（Control mode）
+
+預設網頁完全唯讀。要在瀏覽器裡管理頻道和錄製檔，可以在 `config.toml` 開啟 `[web] control = true`，或在啟動時加上 `--control`：
+
+```toml
+[web]
+control = true       # 允許在狀態網頁進行操作（一律需要登入）
+public_view = true   # 設為 false 則連查看狀態頁也需要先登入
+```
+
+- **登入與安全**：第一次啟用操作模式時會產生 32 bytes 隨機 token 存在 `web_token`（權限 `0600`），啟動時也會印出一次性的登入連結。隨時可用 `twrec web-token [--rotate]` 查看或重新產生（重新產生會立即登出所有瀏覽器）。工作階段採用 `HttpOnly; SameSite=Strict` cookie，所有修改都驗證 CSRF header 與同源 `Origin`/`Host`，同一 IP 連續登入失敗 5 次會鎖定 10 分鐘
+- **可做的操作**：新增／移除頻道、切換各頻道的 `upload`／`IA`／`YouTube` 開關、立即重試失敗的上傳、勾選刪除本機檔案（含未上傳警告確認）、處理轉檔失敗（背景重新轉檔、直接上傳 `.ts`、或選用頻道資料夾內已有的 `.mp4`），以及授權 YouTube。每次變更都會寫進 `actions.jsonl` 與 `twrec.log` 並顯示在 **Activity**
+- **不開放的事**：修改 `config.toml`、下載或播放錄製檔、指定任意路徑都不會在網頁開放
+
+預設只聽 `127.0.0.1`，只有本機能開。如果要從外網或手機操作，建議搭配 `tailscale serve` 或反向代理加上 HTTPS，不要直接開未加密的 port。僅限同區網查看可用：
 
 ```sh
 uv run twrec run --web 0.0.0.0:8787   # 之後用 http://<這台的區網 IP>:8787/ 開啟
 ```
-
-網頁沒有密碼，同一個區網的人都看得到（只能看，不能操作，也不會顯示 IA 金鑰）。有開防火牆的話記得放行這個 port。
 
 ## 分段
 
@@ -303,7 +320,7 @@ ia upload <直播主>-<YYYY-MM-DD> <檔案.mp4> \
 
 - `channels.txt`：頻道清單，一行一個（登入名或網址），後面可加上關閉的開關（`no-upload`、`no-ia`、`no-youtube`），`#` 之後是註解
 - `recordings/<頻道>/`：錄製中的檔案叫做 `rec_*.ts`，錄完才改名；旁邊的 `*.job.json` 記錄上傳狀態
-- `uploaded.jsonl`：上傳紀錄，每個檔案的每個目標各一筆；`youtube_token.json`：YouTube 授權（請勿外流）；`history.jsonl`：錄製紀錄；`twrec.log`：執行紀錄；`recordings/<頻道>/streamlink.log`：streamlink 輸出
+- `uploaded.jsonl`：上傳紀錄，每個檔案的每個目標各一筆；`youtube_token.json`：YouTube 授權（請勿外流）；`web_token`：網頁操作權杖（請勿外流）；`actions.jsonl`：網頁操作紀錄；`history.jsonl`：錄製紀錄；`twrec.log`：執行紀錄；`recordings/<頻道>/streamlink.log`：streamlink 輸出
 
 ## 注意
 

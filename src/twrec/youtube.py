@@ -61,6 +61,19 @@ def read_token(cfg: Config) -> dict | None:
         return None
 
 
+def token_info(cfg: Config) -> dict | None:
+    """Safe metadata about the stored YouTube token (never exposes refresh_token)."""
+    tok = read_token(cfg)
+    if not tok or not tok.get("refresh_token"):
+        return None
+    return {
+        "channel_title": tok.get("channel_title", ""),
+        "channel_id": tok.get("channel_id", ""),
+        "authorized": tok.get("authorized", ""),
+        "client_id_matches": not tok.get("client_id") or tok["client_id"] == cfg.yt_client_id,
+    }
+
+
 def access_token(cfg: Config, force: bool = False) -> str:
     """A current access token, refreshed with the stored refresh token when needed."""
     key = str(cfg.yt_token_file)
@@ -129,51 +142,192 @@ def api_error(r: requests.Response, what: str = "") -> UploadError:
     return UploadError(" ".join(text.split())[:500], retry_at=retry_at)
 
 
+class OAuthFlow:
+    """Loopback PKCE OAuth flow for YouTube, shared by `twrec auth youtube` and the web UI."""
+
+    def __init__(self, cfg: Config, port: int = 0, auto_exchange: bool = False, on_done=None):
+        if not (cfg.yt_client_id and cfg.yt_client_secret):
+            raise ValueError(
+                "Set client_id and client_secret in the [youtube] section of the config first "
+                "(an OAuth client of type \"Desktop app\", see the README)"
+            )
+        self.cfg = cfg
+        self.verifier = secrets.token_urlsafe(64)
+        challenge = base64.urlsafe_b64encode(
+            hashlib.sha256(self.verifier.encode()).digest()
+        ).rstrip(b"=").decode()
+        self.state = secrets.token_urlsafe(16)
+        self.auto_exchange = auto_exchange
+        self._on_done = on_done
+        self._lock = threading.Lock()
+        self._closed = False
+        self._got: dict[str, str] = {}
+        self.got_event = threading.Event()
+        self.status = "waiting"  # waiting | done | error | cancelled
+        self.message = ""
+        self.channel: dict = {}
+        self.created = time.monotonic()
+
+        flow = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+                if "code" not in q and "error" not in q:
+                    self.send_error(404)
+                    return
+                body = "twrec: authorization received, you can close this tab.".encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                flow._receive_callback(q)
+
+            def log_message(self, *args):
+                pass
+
+        self.srv = HTTPServer(("127.0.0.1", port), Handler)
+        self.redirect_uri = f"http://127.0.0.1:{self.srv.server_port}"
+        self.auth_url = AUTH_URL + "?" + urlencode({
+            "client_id": cfg.yt_client_id, "redirect_uri": self.redirect_uri, "response_type": "code",
+            "scope": " ".join(SCOPES), "access_type": "offline", "prompt": "consent", "state": self.state,
+            "code_challenge": challenge, "code_challenge_method": "S256",
+        })
+        self._thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self._thread.start()
+
+    def _receive_callback(self, q: dict[str, str]) -> None:
+        with self._lock:
+            if self._got or self.status != "waiting":
+                return
+            self._got.update(q)
+        self.got_event.set()
+        if self.auto_exchange:
+            threading.Thread(target=self._auto_complete, args=(q,), daemon=True).start()
+
+    def _auto_complete(self, q: dict[str, str]) -> None:
+        try:
+            self.exchange(q)
+        except ValueError:
+            pass
+        finally:
+            self.close()
+            if self._on_done:
+                try:
+                    self._on_done(self)
+                except Exception:
+                    log.exception("YouTube OAuth completion callback failed")
+
+    def finish_url(self, url_str: str) -> dict:
+        """Complete the flow using a pasted redirect URL. Returns channel info dict or raises ValueError."""
+        q = {k: v[0] for k, v in parse_qs(urlparse(url_str.strip()).query).items()}
+        if "code" not in q and "error" not in q:
+            raise ValueError("That is not the URL of the redirect (it contains code=...)")
+        try:
+            return self.exchange(q)
+        finally:
+            self.close()
+
+    def exchange(self, got: dict[str, str]) -> dict:
+        """Exchange the OAuth callback params for tokens and write youtube_token.json."""
+        with self._lock:
+            if self.status == "done":
+                return self.channel
+            if self.status == "cancelled":
+                raise ValueError("Authorization was cancelled")
+            try:
+                channel, msg = self._do_exchange(got)
+            except ValueError as e:
+                self.status = "error"
+                self.message = str(e)
+                raise
+            self.status = "done"
+            self.channel = channel
+            self.message = msg
+            return channel
+
+    def _do_exchange(self, got: dict[str, str]) -> tuple[dict, str]:
+        cfg = self.cfg
+        if "error" in got:
+            raise ValueError(f"Authorization failed: {got['error']}")
+        if got.get("state") != self.state:
+            raise ValueError("Authorization failed: the answer is not for this request (state does not match)")
+        try:
+            r = requests.post(TOKEN_URL, data={
+                "code": got["code"], "client_id": cfg.yt_client_id, "client_secret": cfg.yt_client_secret,
+                "code_verifier": self.verifier, "grant_type": "authorization_code",
+                "redirect_uri": self.redirect_uri}, timeout=30)
+            body = r.json()
+        except (requests.RequestException, ValueError) as e:
+            raise ValueError(f"Could not get a token: {e!r}") from None
+        if "refresh_token" not in body:
+            raise ValueError(
+                f"Could not get a token: HTTP {r.status_code} {body.get('error', '')} "
+                f"{body.get('error_description', '')}".strip()
+            )
+        granted = set(body.get("scope", "").split())
+        missing = [s for s in SCOPES if s not in granted]
+        if missing:
+            raise ValueError(
+                "Not all permissions were granted (missing " + ", ".join(missing) + "); run it again and allow both"
+            )
+        channel = {}
+        try:
+            c = requests.get(f"{API}/channels", params={"part": "snippet", "mine": "true"},
+                             headers={"Authorization": f"Bearer {body['access_token']}"}, timeout=30)
+            items = c.json().get("items") or []
+            if items:
+                channel = {"channel_id": items[0]["id"], "channel_title": items[0]["snippet"]["title"]}
+        except (requests.RequestException, ValueError, LookupError):
+            pass
+        tok = {"refresh_token": body["refresh_token"], "client_id": cfg.yt_client_id, "scope": body.get("scope", ""),
+               "authorized": datetime.now(timezone.utc).isoformat(), **channel}
+        write_private(cfg.yt_token_file, json.dumps(tok, ensure_ascii=False, indent=2))
+        with _tokens_lock:
+            _tokens[str(cfg.yt_token_file)] = (body["access_token"], time.time() + float(body.get("expires_in", 3600)))
+        if channel:
+            msg = f'Authorized YouTube channel "{channel["channel_title"]}" ({channel["channel_id"]})'
+        else:
+            msg = "Authorized, but this Google account has no YouTube channel yet: create one before uploading"
+        return channel, msg
+
+    def cancel(self) -> None:
+        with self._lock:
+            if self.status == "waiting":
+                self.status = "cancelled"
+                self.message = "Cancelled"
+        self.close()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        try:
+            self.srv.shutdown()
+        finally:
+            self.srv.server_close()
+
+
 def authorize(cfg: Config, port: int = 0) -> None:
     """`twrec auth youtube`: OAuth for installed apps (loopback redirect with PKCE). Works headless too:
     the redirect to 127.0.0.1 then fails to load in the browser, and the user pastes its URL here."""
-    if not (cfg.yt_client_id and cfg.yt_client_secret):
-        sys.exit("Set client_id and client_secret in the [youtube] section of the config first "
-                 "(an OAuth client of type \"Desktop app\", see the README)")
-    verifier = secrets.token_urlsafe(64)
-    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
-    state = secrets.token_urlsafe(16)
-    got: dict[str, str] = {}
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
-            if "code" not in q and "error" not in q:
-                self.send_error(404)
-                return
-            got.update(q)
-            body = "twrec: authorization received, you can close this tab.".encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *args):
-            pass
-
-    srv = HTTPServer(("127.0.0.1", port), Handler)
-    redirect = f"http://127.0.0.1:{srv.server_port}"
-    url = AUTH_URL + "?" + urlencode({
-        "client_id": cfg.yt_client_id, "redirect_uri": redirect, "response_type": "code",
-        "scope": " ".join(SCOPES), "access_type": "offline", "prompt": "consent", "state": state,
-        "code_challenge": challenge, "code_challenge_method": "S256"})
+    try:
+        flow = OAuthFlow(cfg, port=port, auto_exchange=False)
+    except ValueError as e:
+        sys.exit(str(e))
     print("Open this URL in a browser and allow access with the Google account of your YouTube channel:\n")
-    print(url)
-    print(f"\nWaiting for the redirect to {redirect} ...\n"
+    print(flow.auth_url)
+    print(f"\nWaiting for the redirect to {flow.redirect_uri} ...\n"
           "If the browser is on another machine, that page will not load: copy its URL from the\n"
           "address bar and paste it here, then press Enter.")
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    got: dict[str, str] = {}
     stdin = True
     try:
-        while not got:
+        while not got and not flow.got_event.is_set():
             if not stdin:
-                time.sleep(0.5)
+                flow.got_event.wait(0.5)
                 continue
             try:
                 ready, _, _ = select.select([sys.stdin], [], [], 0.5)
@@ -190,43 +344,16 @@ def authorize(cfg: Config, port: int = 0) -> None:
                 got.update(q)
             elif line.strip():
                 print("That is not the URL of the redirect (it contains code=...); try again.")
+        if not got:
+            got = dict(flow._got)
     except KeyboardInterrupt:
         sys.exit("\nCancelled")
     finally:
-        srv.shutdown()
-    if "error" in got:
-        sys.exit(f"Authorization failed: {got['error']}")
-    if got.get("state") != state:
-        sys.exit("Authorization failed: the answer is not for this request (state does not match)")
+        flow.close()
     try:
-        r = requests.post(TOKEN_URL, data={
-            "code": got["code"], "client_id": cfg.yt_client_id, "client_secret": cfg.yt_client_secret,
-            "code_verifier": verifier, "grant_type": "authorization_code", "redirect_uri": redirect}, timeout=30)
-        body = r.json()
-    except (requests.RequestException, ValueError) as e:
-        sys.exit(f"Could not get a token: {e!r}")
-    if "refresh_token" not in body:
-        sys.exit(f"Could not get a token: HTTP {r.status_code} {body.get('error', '')} "
-                 f"{body.get('error_description', '')}")
-    granted = set(body.get("scope", "").split())
-    missing = [s for s in SCOPES if s not in granted]
-    if missing:
-        sys.exit("Not all permissions were granted (missing " + ", ".join(missing) + "); run it again "
-                 "and allow both")
-    channel = {}
-    try:
-        c = requests.get(f"{API}/channels", params={"part": "snippet", "mine": "true"},
-                         headers={"Authorization": f"Bearer {body['access_token']}"}, timeout=30)
-        items = c.json().get("items") or []
-        if items:
-            channel = {"channel_id": items[0]["id"], "channel_title": items[0]["snippet"]["title"]}
-    except (requests.RequestException, ValueError, LookupError):
-        pass
-    tok = {"refresh_token": body["refresh_token"], "client_id": cfg.yt_client_id, "scope": body.get("scope", ""),
-           "authorized": datetime.now(timezone.utc).isoformat(), **channel}
-    write_private(cfg.yt_token_file, json.dumps(tok, ensure_ascii=False, indent=2))
-    with _tokens_lock:
-        _tokens[str(cfg.yt_token_file)] = (body["access_token"], time.time() + float(body.get("expires_in", 3600)))
+        channel = flow.exchange(got)
+    except ValueError as e:
+        sys.exit(str(e))
     if channel:
         print(f"\nAuthorized: YouTube channel \"{channel['channel_title']}\" ({channel['channel_id']})")
     else:

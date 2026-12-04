@@ -16,10 +16,11 @@ from .config import (
     Config,
     MASTER,
     SWITCHES,
+    add_channels,
     off_token,
-    parse_channel_line,
     parse_login,
     read_channel_opts,
+    remove_channels,
     set_channel_upload,
 )
 from .jobs import (
@@ -27,7 +28,7 @@ from .jobs import (
     Interrupted,
     _derive_queue,
     _verify_queue,
-    delete_entry,
+    delete_entries,
     describe_targets,
     job_view,
     list_jobs,
@@ -48,6 +49,7 @@ from .stopping import (
 from .upload import housekeeping, process_job, ready_targets, target_problem
 from .util import Stopped, check_stop, hms, human
 from .web import parse_listen, serve_web
+from .web_control import ensure_web_token, rotate_web_token
 
 
 def cmd_init(args) -> None:
@@ -65,41 +67,23 @@ def cmd_init(args) -> None:
 
 def cmd_add(args) -> None:
     cfg = Config(Path(args.config))
-    current = cfg.channels()
-    new = []
-    for c in args.channels:
-        login = parse_login(c)
-        if not login:
-            print(f"Invalid channel: {c}")
-        elif login in current or login in new:
-            print(f"Already listed: {login}")
-        else:
-            new.append(login)
-    if new:
-        text = cfg.channels_file.read_text("utf-8") if cfg.channels_file.exists() else ""
-        if text and not text.endswith("\n"):
-            text += "\n"
-        off = [off_token(n) for n in SWITCHES if getattr(args, f"no_{n}", False)]
-        suffix = "".join(f" {t}" for t in off)
-        cfg.channels_file.write_text(text + "".join(f"{l}{suffix}\n" for l in new), "utf-8")
-        print("Added: " + ", ".join(new) + (f" ({', '.join(off)})" if off else "")
+    off = {n for n in SWITCHES if getattr(args, f"no_{n}", False)}
+    added, already, invalid = add_channels(cfg.channels_file, args.channels, off)
+    for c in invalid:
+        print(f"Invalid channel: {c}")
+    for login in already:
+        print(f"Already listed: {login}")
+    if added:
+        off_toks = [off_token(n) for n in SWITCHES if n in off]
+        print("Added: " + ", ".join(added) + (f" ({', '.join(off_toks)})" if off_toks else "")
               + " (a running watcher picks this up on its next check)")
 
 
 def cmd_rm(args) -> None:
     cfg = Config(Path(args.config))
-    targets = {parse_login(c) for c in args.channels}
     if not cfg.channels_file.exists():
         return
-    kept, removed = [], []
-    for line in cfg.channels_file.read_text("utf-8").splitlines():
-        c = parse_channel_line(line)
-        login = c[0] if c else None
-        if login in targets:
-            removed.append(login)
-        else:
-            kept.append(line)
-    cfg.channels_file.write_text("\n".join(kept) + "\n", "utf-8")
+    removed = remove_channels(cfg.channels_file, args.channels)
     print("Removed: " + (", ".join(removed) or "(none)") + " (recordings in progress are not interrupted)")
 
 
@@ -196,17 +180,10 @@ def cmd_delete(args) -> None:
         except EOFError:
             print("Cancelled (use -y to skip the prompt)")
             return
-    deleted = 0
-    for e in entries:
-        err = delete_entry(e)
-        if err:
-            print(f"  skipped {e['path'].name}: {err}")
-        else:
-            deleted += 1
-    gone = {str(e["path"]) for e in entries if not e["path"].exists()}
-    if gone and cfg.base.exists():  # drop verify entries of deleted uploaded files
-        _verify_queue(cfg, lambda q: [q.pop(k) for k in list(q) if str(Path(k).resolve()) in gone])
-    print(f"Deleted {deleted} file(s)")
+    deleted, skipped = delete_entries(cfg, entries)
+    for e, err in skipped:
+        print(f"  skipped {e['path'].name}: {err}")
+    print(f"Deleted {len(deleted)} file(s)")
 
 
 def cmd_resolve(args) -> None:
@@ -425,6 +402,31 @@ def cmd_upload(args) -> None:
         print(f"{n} file(s) need attention and were not uploaded (see `twrec status`)")
 
 
+def cmd_web_token(args) -> None:
+    cfg = Config(Path(args.config))
+    if args.rotate:
+        tok = rotate_web_token(cfg)
+        print(tok)
+        print(f"Rotated {cfg.web_token_file} (0600); all existing browser sessions are now signed out.",
+              file=sys.stderr)
+    else:
+        existed = cfg.web_token_file.exists()
+        tok = ensure_web_token(cfg)
+        print(tok)
+        if not existed:
+            print(f"Created {cfg.web_token_file} (0600).", file=sys.stderr)
+
+
+def cmd_run(args) -> None:
+    if args.control and not args.web:
+        sys.exit("--control requires --web")
+    cfg = Config(Path(args.config))
+    control = True if args.control else None
+    Watcher(cfg, not args.no_upload, skip=[t for t in TARGETS if getattr(args, f"no_{t}")]).run(
+        args.web, web_control=control
+    )
+
+
 def main() -> None:
     p = argparse.ArgumentParser(prog="twrec", description="Record Twitch live streams and upload them to the Internet Archive and/or YouTube")
     p.add_argument("-c", "--config", default="config.toml", help="config file path (default: ./config.toml)")
@@ -436,8 +438,9 @@ def main() -> None:
     for t in TARGETS:
         r.add_argument(f"--no-{t}", action="store_true", help=f"do not upload to {TARGET_LABELS[t]} in this run")
     r.add_argument("--web", metavar="[HOST:]PORT", help="also serve the status page, e.g. 8787 (binds 127.0.0.1 by default)")
-    r.set_defaults(fn=lambda a: Watcher(Config(Path(a.config)), not a.no_upload,
-                                        skip=[t for t in TARGETS if getattr(a, f"no_{t}")]).run(a.web))
+    r.add_argument("--control", action="store_true",
+                   help="enable web control mode for this run (requires login; overrides [web] control)")
+    r.set_defaults(fn=cmd_run)
     sub.add_parser("status", help="show watcher/recording/upload status").set_defaults(fn=cmd_status)
     st = sub.add_parser("stop", help="stop the running `twrec run` cleanly (like Ctrl+C or q in its terminal)")
     how = st.add_mutually_exclusive_group()
@@ -494,14 +497,21 @@ def main() -> None:
     for t in TARGETS:
         u.add_argument(f"--no-{t}", action="store_true", help=f"do not upload to {TARGET_LABELS[t]} now")
     u.set_defaults(fn=cmd_upload)
-    w = sub.add_parser("web", help="serve the status page (read-only; can run separately from run)")
+    w = sub.add_parser("web", help="serve the status page (read-only by default; add --control to allow changes)")
     w.add_argument("listen", nargs="?", default="8787", metavar="[HOST:]PORT",
                    help="default: 127.0.0.1:8787")
-    w.set_defaults(fn=lambda a: serve_web(Config(Path(a.config)), *parse_listen(a.listen)))
+    w.add_argument("--control", action="store_true",
+                   help="enable web control mode (requires login; overrides [web] control)")
+    w.set_defaults(fn=lambda a: serve_web(Config(Path(a.config)), *parse_listen(a.listen),
+                                          control=True if a.control else None))
+    wt = sub.add_parser("web-token", help="show or rotate the web control token (web_token)")
+    wt.add_argument("--rotate", action="store_true",
+                    help="generate a new token (invalidates all existing browser sessions)")
+    wt.set_defaults(fn=cmd_web_token)
     args = p.parse_args()
 
     handlers: list[logging.Handler] = [logging.StreamHandler()]
-    if args.cmd == "run":
+    if args.cmd == "run" or (args.cmd == "web" and Path(args.config).resolve().exists()):
         handlers.append(logging.FileHandler(Path(args.config).resolve().parent / "twrec.log",
                                             encoding="utf-8"))
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,

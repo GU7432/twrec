@@ -22,7 +22,7 @@ from .jobs import finalize_job, job_identifier, list_jobs, lock_path, remux_only
 from .stopping import Keys, describe_leftover, leftover_processes
 from .upload import housekeeping, process_job, ready_targets
 from .util import STOP, Stopped, check_stop, hms, human, parse_time, running_children, stop_children, try_lock, unlock, write_json
-from .web import make_web_server, parse_listen
+from .web import announce_web_server, make_web_server, parse_listen
 
 log = logging.getLogger("twrec")
 
@@ -588,7 +588,7 @@ class Watcher:
                 log.warning("Failed to write state.json: %s; will keep trying", e)
             self.state_error = True
 
-    def run(self, web: str | None = None) -> None:
+    def run(self, web: str | None = None, web_control: bool | None = None) -> None:
         cfg = self.cfg
         listen = parse_listen(web) if web else None
         cfg.output_dir.mkdir(parents=True, exist_ok=True)
@@ -606,8 +606,8 @@ class Watcher:
         web_srv = None
         try:
             if listen:
-                web_srv = make_web_server(cfg, *listen)
-                log.info("Status page: http://%s:%d/", *listen)
+                web_srv = make_web_server(cfg, *listen, control=web_control)
+                announce_web_server(web_srv, *listen)
                 threading.Thread(target=web_srv.serve_forever, daemon=True,
                                  name="web").start()
             for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGUSR1):  # SIGHUP: the terminal was closed

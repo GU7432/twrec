@@ -9,7 +9,7 @@ import tomllib
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .util import write_text_atomic
+from .util import try_lock, unlock, write_text_atomic
 
 
 # ───────────────────────── Config ─────────────────────────
@@ -75,6 +75,10 @@ category_id = "20"           # 20 = Gaming, 22 = People & Blogs, 24 = Entertainm
 privacy = "private"          # private / unlisted / public
 made_for_kids = false
 notify_subscribers = false
+
+[web]
+control = false              # true = allow making changes from the status page (requires login; token in web_token)
+public_view = true           # false = require login to view the status page too (when control = true)
 """
 DURATION_RE = re.compile(r"^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$")
 
@@ -173,6 +177,11 @@ class Config:
             sys.exit(f"Invalid [youtube] privacy in {self.path}: {self.yt_privacy!r} (one of {', '.join(YT_PRIVACY)})")
         self.yt_made_for_kids = bool(yt.get("made_for_kids", False))
         self.yt_notify = bool(yt.get("notify_subscribers", False))
+        web = d.get("web", {})
+        self.web_control = bool(web.get("control", False))
+        self.web_public_view = bool(web.get("public_view", True))
+        self.web_token_file = self.base / "web_token"
+        self.actions_file = self.base / "actions.jsonl"
         # Upload targets switched on, in upload order (whatever the master switch says). One that is not set
         # up yet (no keys, not authorized) still counts: files wait for it instead of being deleted without it
         self.targets = [t for t, on in (("ia", self.ia_enabled), ("youtube", self.yt_enabled)) if on]
@@ -270,6 +279,62 @@ def read_channels(path: Path) -> list[str]:
     return list(read_channel_opts(path))
 
 
+def _channels_lock(path: Path):
+    return try_lock(path.with_name(".channels.lock"), block=True)
+
+
+def add_channels(path: Path, channels: list[str],
+                 off: set[str] | frozenset[str] = frozenset()) -> tuple[list[str], list[str], list[str]]:
+    """Add channels to channels.txt with the given switches off.
+    Returns (added, already_listed, invalid)."""
+    lock = _channels_lock(path)
+    try:
+        current = set(read_channels(path))
+        added, already, invalid = [], [], []
+        for c in channels:
+            login = parse_login(c)
+            if not login:
+                invalid.append(c)
+            elif login in current or login in added:
+                already.append(login)
+            else:
+                added.append(login)
+        if added:
+            text = path.read_text("utf-8") if path.exists() else ""
+            if text and not text.endswith("\n"):
+                text += "\n"
+            off_tokens = [off_token(n) for n in SWITCHES if n in off]
+            suffix = "".join(f" {t}" for t in off_tokens)
+            write_text_atomic(path, text + "".join(f"{l}{suffix}\n" for l in added))
+        return added, already, invalid
+    finally:
+        unlock(lock)
+
+
+def remove_channels(path: Path, channels: list[str]) -> list[str]:
+    """Remove channels from channels.txt. Preserves comments and other lines. Returns removed logins."""
+    targets = {l for c in channels if (l := parse_login(c))}
+    if not path.exists() or not targets:
+        return []
+    lock = _channels_lock(path)
+    try:
+        if not path.exists():
+            return []
+        kept, removed = [], []
+        for line in path.read_text("utf-8").splitlines():
+            c = parse_channel_line(line)
+            login = c[0] if c else None
+            if login in targets:
+                removed.append(login)
+            else:
+                kept.append(line)
+        if removed:
+            write_text_atomic(path, ("\n".join(kept) + "\n") if kept else "")
+        return removed
+    finally:
+        unlock(lock)
+
+
 def set_channel_upload(path: Path, logins: set[str], on: bool, switch: str | None = None) -> list[str]:
     """Turn one switch (the master switch by default, or a target's) on or off for these channels in
     channels.txt. The other switches stay as they are. Preserves comments and other words on the line.
@@ -277,18 +342,24 @@ def set_channel_upload(path: Path, logins: set[str], on: bool, switch: str | Non
     switch = switch or MASTER
     if not path.exists():
         return []
-    lines, changed = [], []
-    for line in path.read_text("utf-8").splitlines():
-        c = parse_channel_line(line)
-        if c and c[0] in logins and (switch in c[1]) == on:
-            off = set(c[1]) - {switch} if on else set(c[1]) | {switch}
-            body, sep, comment = line.partition("#")
-            words = body.split()
-            # Keep the user's own words; only the switches are rewritten, in a fixed order
-            tok = [words[0]] + [w for w in words[1:] if not parse_channel_line(f"x {w}")[1]]
-            tok += [off_token(n) for n in SWITCHES if n in off]
-            line = " ".join(tok) + (f"  {sep}{comment}" if sep else "")
-            changed.append(c[0])
-        lines.append(line)
-    write_text_atomic(path, "\n".join(lines) + "\n")
-    return changed
+    lock = _channels_lock(path)
+    try:
+        if not path.exists():
+            return []
+        lines, changed = [], []
+        for line in path.read_text("utf-8").splitlines():
+            c = parse_channel_line(line)
+            if c and c[0] in logins and (switch in c[1]) == on:
+                off = set(c[1]) - {switch} if on else set(c[1]) | {switch}
+                body, sep, comment = line.partition("#")
+                words = body.split()
+                # Keep the user's own words; only the switches are rewritten, in a fixed order
+                tok = [words[0]] + [w for w in words[1:] if not parse_channel_line(f"x {w}")[1]]
+                tok += [off_token(n) for n in SWITCHES if n in off]
+                line = " ".join(tok) + (f"  {sep}{comment}" if sep else "")
+                changed.append(c[0])
+            lines.append(line)
+        write_text_atomic(path, "\n".join(lines) + "\n")
+        return changed
+    finally:
+        unlock(lock)

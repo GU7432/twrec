@@ -32,6 +32,8 @@ uv run twrec auth [youtube]   # show which upload targets are ready / authorize 
 uv run twrec files [channel…] # list every recording on disk with its state, see below
 uv run twrec delete <channel> <date|file>…  # delete local recordings, see below
 uv run twrec resolve <file> …  # deal with a failed mp4 remux, see below
+uv run twrec web [8787] [--control]  # serve the status page (optional authenticated controls)
+uv run twrec web-token [--rotate]    # show or rotate the web control token
 ```
 
 To keep it running, use tmux or a systemd user service running `uv run --project /path/to/twrec twrec -c /path/to/config.toml run` (see [Stopping](#stopping) for the settings that let it stop cleanly).
@@ -76,7 +78,7 @@ What the switches do:
 - **A target off in `config.toml`**: the same, for every channel
 - **A target off for one run** (`run --no-ia`) is different: files are kept for it, as with the master switch, so a later run or `twrec upload` uploads them there. `twrec upload --no-ia` / `--no-youtube` works the same way
 - A running `run` applies `channels.txt` changes immediately; a file already uploading finishes. `config.toml` changes need a restart
-- The status page only shows the switches ("Upload off", "YouTube off" next to the channel); changes are made through the CLI or `channels.txt`
+- By default the status page only shows the switches ("Upload off", "YouTube off" next to the channel); in [control mode](#status-page) you can toggle them from the browser too
 
 ## Uploading skipped recordings later
 
@@ -252,21 +254,36 @@ TimeoutStopSec=90     # more than stop_timeout + 15 s; only then does systemd ki
 ## Status page
 
 ```sh
-uv run twrec run --web 8787   # serve the page alongside monitoring (listens on 127.0.0.1 only)
-uv run twrec web 8787         # or run it separately; read-only, does not affect recording
+uv run twrec run --web 8787             # serve the page alongside monitoring (read-only, binds 127.0.0.1)
+uv run twrec web 8787                   # or run it separately; read-only by default
+uv run twrec web 8787 --control         # enable control mode (requires sign-in)
+uv run twrec run --web 8787 --control   # watcher + control mode
+uv run twrec web-token [--rotate]       # show or regenerate the control token
 ```
 
-It shows which channels are recording, recorded duration, time since the stream went live, per-channel write speed and bitrate, machine-wide network up/down, free disk space, IA upload progress and speed, the upload queue with failure reasons, which channels have uploading off, and history (`history.jsonl`, one entry per finished file). The page refreshes every 2 seconds.
+It shows which channels are recording, recorded duration, time since the stream went live, per-channel write speed and bitrate, machine-wide network up/down, free disk space, upload progress and speed, the upload queue with failure reasons, which channels have uploading off, and history (`history.jsonl`, one entry per finished file). The page refreshes every 2 seconds.
 
-**Files on disk** lists every local recording with the same date, size, state and item as `twrec files` (see the state table above), grouped by channel. You can filter by channel and date range; failed files also show the reason and when they will be retried. This list refreshes every 10 seconds. It is view only: files can't be downloaded, played or deleted from the page; use `twrec delete` to delete them.
+**Files on disk** lists every local recording with the same date, size, state and item as `twrec files` (see the state table above), grouped by channel. You can filter by channel and date range; failed files also show the reason and when they will be retried. This list refreshes every 10 seconds. Files can never be downloaded or played from the page.
 
-By default it listens on `127.0.0.1`, so only the local machine can open it. To view it from a phone or computer on the same LAN, listen on all interfaces:
+### Control mode
+
+By default the status page is strictly read-only. To allow managing channels and recordings from the browser, enable control mode in `config.toml` (`[web] control = true`) or pass `--control` to `twrec web` / `twrec run --web`:
+
+```toml
+[web]
+control = true       # allow changes from the status page (always requires sign-in)
+public_view = true   # set to false to require sign-in before viewing the page too
+```
+
+- **Sign-in**: the first time control mode starts, twrec generates a random 32-byte token in `web_token` (mode `0600`) and prints a one-time sign-in link on startup. Show or rotate the token anytime with `twrec web-token [--rotate]` (rotating immediately signs out every browser). Sessions use `HttpOnly; SameSite=Strict` cookies with CSRF + Origin checks and lock out after 5 wrong attempts for 10 minutes
+- **What you can do**: add/remove channels, toggle per-channel `upload` / `IA` / `YouTube` switches, retry failed uploads now, delete selected local files (with confirmation for unuploaded files), resolve failed mp4 remuxes (remux in background, upload `.ts`, or pick an existing `.mp4` in the channel's folder), and authorize YouTube. Every change is recorded in `actions.jsonl` and `twrec.log` and shown under **Activity**
+- **What stays in the CLI**: editing `config.toml`, downloading/playing recordings, and uploading arbitrary paths are not exposed on the web
+
+By default it listens on `127.0.0.1`, so only the local machine can open it. To access it from another device, prefer `tailscale serve` or a reverse proxy with HTTPS instead of exposing an unencrypted port directly. For LAN-only viewing:
 
 ```sh
 uv run twrec run --web 0.0.0.0:8787   # then open http://<this machine's LAN IP>:8787/
 ```
-
-The page has no password: anyone on the same LAN can see it (view only — no controls, and IA keys are never shown). If a firewall is enabled, allow the port.
 
 ## Segmenting
 
@@ -303,7 +320,7 @@ ia upload <streamer>-<YYYY-MM-DD> <file.mp4> \
 
 - `channels.txt`: channel list, one per line (login or URL), optionally followed by the switches that are off (`no-upload`, `no-ia`, `no-youtube`); `#` starts a comment
 - `recordings/<channel>/`: files being recorded are named `rec_*.ts` and renamed when finished; the adjacent `*.job.json` tracks upload state
-- `uploaded.jsonl`: upload log, one entry per file and target; `youtube_token.json`: YouTube authorization (private); `history.jsonl`: recording history; `twrec.log`: run log; `recordings/<channel>/streamlink.log`: streamlink output
+- `uploaded.jsonl`: upload log, one entry per file and target; `youtube_token.json`: YouTube authorization (private); `web_token`: web control token (private); `actions.jsonl`: web control activity log; `history.jsonl`: recording history; `twrec.log`: run log; `recordings/<channel>/streamlink.log`: streamlink output
 
 ## Notes
 

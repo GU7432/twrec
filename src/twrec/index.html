@@ -19,9 +19,13 @@
   --ok:#1f8849;
   --warn:#b46d12;
   --acc:#5b4bd6;
+  --acc-hover:#4b3bc4;
   --shadow-sm:0 1px 2px rgba(20,20,18,.04),0 1px 1px rgba(20,20,18,.03);
+  --shadow-lg:0 22px 60px rgba(15,15,13,.22),0 4px 16px rgba(15,15,13,.1);
   --radius-sm:8px;
   --radius-md:12px;
+  --radius-lg:16px;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono",monospace;
   accent-color:var(--acc);
 }
 @media(prefers-color-scheme:dark){
@@ -40,7 +44,9 @@
     --ok:#4ec882;
     --warn:#e5ad4d;
     --acc:#9182ff;
+    --acc-hover:#a497ff;
     --shadow-sm:0 1px 2px rgba(0,0,0,.28);
+    --shadow-lg:0 24px 64px rgba(0,0,0,.62);
   }
 }
 :root[data-theme="dark"]{
@@ -59,7 +65,9 @@
   --ok:#4ec882;
   --warn:#e5ad4d;
   --acc:#9182ff;
+  --acc-hover:#a497ff;
   --shadow-sm:0 1px 2px rgba(0,0,0,.28);
+  --shadow-lg:0 24px 64px rgba(0,0,0,.62);
 }
 :root[data-theme="light"]{color-scheme:light}
 
@@ -75,7 +83,8 @@ body{
   -webkit-font-smoothing:antialiased;
   text-rendering:optimizeLegibility;
 }
-main{max-width:1140px;margin:0 auto;padding:0 20px 64px}
+main{max-width:1140px;margin:0 auto;padding:0 20px 84px}
+[hidden]{display:none!important}
 
 .topbar{
   position:sticky;top:0;z-index:20;
@@ -100,7 +109,8 @@ h2{
   text-transform:uppercase;letter-spacing:.08em;
   margin:30px 0 10px;
 }
-.mut{color:var(--mut)}.num{font-variant-numeric:tabular-nums}.grow{flex:1}.sm-t{font-size:12px}
+h2 .hint{font-size:12px;font-weight:400;text-transform:none;letter-spacing:0;color:var(--mut)}
+.mut{color:var(--mut)}.num{font-variant-numeric:tabular-nums}.grow{flex:1}.sm-t{font-size:12px}.nowrap{white-space:nowrap}
 a{color:var(--acc);text-decoration:none}
 a:hover{text-decoration:underline}
 
@@ -115,11 +125,32 @@ a:hover{text-decoration:underline}
   border-color:color-mix(in srgb,var(--warn) 38%,var(--line));
   background:color-mix(in srgb,var(--warn) 10%,var(--card));
 }
+.pill.ctl{
+  border-color:color-mix(in srgb,var(--acc) 45%,var(--line));
+  background:color-mix(in srgb,var(--acc) 10%,var(--card));
+  color:var(--acc);
+}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--mut);flex-shrink:0}
 .dot.on{background:var(--ok);box-shadow:0 0 0 3px color-mix(in srgb,var(--ok) 20%,transparent)}
 .dot.rec{background:var(--rec);box-shadow:0 0 0 3px color-mix(in srgb,var(--rec) 24%,transparent);animation:pulse 1.7s ease-in-out infinite}
 @keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.4;transform:scale(.88)}}
 
+/* Buttons & Inputs */
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  font:inherit;font-size:13px;font-weight:550;line-height:1.25;
+  border:1px solid var(--acc);background:var(--acc);color:#fff;
+  border-radius:var(--radius-sm);padding:7px 14px;cursor:pointer;white-space:nowrap;
+  transition:background .15s ease,border-color .15s ease,transform .08s ease,box-shadow .15s ease,opacity .15s ease;
+}
+.btn:hover:not(:disabled){background:var(--acc-hover);border-color:var(--acc-hover);box-shadow:0 2px 10px color-mix(in srgb,var(--acc) 30%,transparent);text-decoration:none}
+.btn:active:not(:disabled){transform:translateY(1px)}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn.ghost{background:var(--card);color:var(--fg);border-color:var(--line-strong)}
+.btn.ghost:hover:not(:disabled){background:var(--surface-hover);border-color:var(--line-strong);box-shadow:none}
+.btn.danger{background:var(--rec);border-color:var(--rec)}
+.btn.danger:hover:not(:disabled){background:color-mix(in srgb,var(--rec) 88%,#000);border-color:color-mix(in srgb,var(--rec) 88%,#000);box-shadow:0 2px 10px color-mix(in srgb,var(--rec) 32%,transparent)}
+.btn.sm{font-size:12px;padding:5px 10px;border-radius:7px}
 .icon-btn{
   display:inline-flex;align-items:center;justify-content:center;
   width:30px;height:30px;border-radius:8px;
@@ -127,7 +158,16 @@ a:hover{text-decoration:underline}
   cursor:pointer;transition:background .15s,color .15s,border-color .15s;
 }
 .icon-btn:hover{background:var(--surface-hover);color:var(--fg);border-color:var(--line-strong)}
-.icon-btn:focus-visible,.filters select:focus-visible,.filters input:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.btn:focus-visible,.sw:focus-visible,.in:focus-visible,.icon-btn:focus-visible,.filters select:focus-visible,.filters input:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+
+.in{
+  font:inherit;font-size:13px;color:var(--fg);
+  background:var(--surface-2);border:1px solid var(--line-strong);
+  border-radius:var(--radius-sm);padding:7px 10px;min-width:240px;
+  transition:border-color .15s,background .15s,box-shadow .15s;
+}
+.in:focus{border-color:var(--acc);background:var(--card);box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 16%,transparent);outline:none}
+.in::placeholder{color:var(--mut)}
 
 .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:12px}
 .tile{
@@ -184,10 +224,13 @@ a:hover{text-decoration:underline}
 }
 .kv .k{font-size:11px;color:var(--mut)}.kv .v{font-weight:650;font-size:13.5px;margin-top:1px}
 
+/* Panels & Tables */
+.panel{background:var(--card);border:1px solid var(--line);border-radius:var(--radius-md);box-shadow:var(--shadow-sm);overflow:hidden}
 .table-wrap{
   background:var(--card);border:1px solid var(--line);border-radius:var(--radius-md);
   box-shadow:var(--shadow-sm);overflow-x:auto;-webkit-overflow-scrolling:touch;
 }
+.panel .table-wrap{border:0;border-radius:0;box-shadow:none;border-top:1px solid var(--line)}
 .scroll{max-height:520px;overflow:auto}
 table{width:100%;border-collapse:collapse;background:transparent}
 th,td{text-align:left;padding:10px 11px;border-bottom:1px solid var(--line);vertical-align:middle}
@@ -198,14 +241,68 @@ th{
 tbody tr:last-child td{border-bottom:0}
 tbody tr:not(.grp):hover td{background:var(--surface-hover)}
 td.r,th.r{text-align:right}
+td.c,th.c{text-align:center}
 td.num,td.r{white-space:nowrap}
 .ell{max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#files-table .ell{max-width:240px}
+#files-table .err-line{max-width:300px}
 tr.grp td{
   background:var(--surface-2);font-weight:650;font-size:13px;padding:8px 14px;
   border-top:1px solid var(--line);
 }
 tr.grp:first-child td{border-top:0}
 tr.grp .mut{font-weight:400;margin-left:6px;font-size:12px}
+tr.sel td{background:color-mix(in srgb,var(--acc) 8%,var(--card))}
+tbody tr.sel:hover td{background:color-mix(in srgb,var(--acc) 11%,var(--card))}
+
+/* Channel toolbar & switches */
+.bar2{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:12px 14px}
+.chk-pill{
+  display:inline-flex;align-items:center;gap:6px;
+  padding:5px 10px;border-radius:var(--radius-sm);
+  border:1px solid var(--line);background:var(--surface-2);
+  font-size:12.5px;color:var(--mut);cursor:pointer;user-select:none;
+  transition:border-color .15s,color .15s,background .15s;
+}
+.chk-pill:hover{border-color:var(--line-strong);color:var(--fg)}
+.chk-pill:has(input:checked){
+  border-color:color-mix(in srgb,var(--acc) 45%,var(--line));
+  background:color-mix(in srgb,var(--acc) 10%,var(--card));
+  color:var(--fg);
+}
+.chk-pill input{margin:0;cursor:pointer}
+.cfg-note{
+  font-size:11.5px;color:var(--mut);background:var(--surface-2);
+  border:1px solid var(--line);padding:4px 9px;border-radius:999px;white-space:nowrap;
+}
+.sw{
+  appearance:none;border:0;padding:0;margin:0;
+  display:inline-block;width:38px;height:22px;border-radius:999px;
+  background:var(--line-strong);position:relative;vertical-align:middle;cursor:pointer;
+  transition:background .18s ease,opacity .15s ease;
+}
+.sw:after{
+  content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;
+  background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.28);
+  transition:transform .2s cubic-bezier(.22,1,.36,1);
+}
+.sw[aria-checked="true"]{background:var(--ok)}
+.sw[aria-checked="true"]:after{transform:translateX(16px)}
+.sw:disabled{opacity:.38;cursor:not-allowed}
+
+/* Upload Targets */
+.targets{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:12px}
+.tgt{display:flex;justify-content:space-between;align-items:center;gap:14px}
+.tgt-main{display:flex;align-items:center;gap:12px;min-width:0}
+.tgt-ico{
+  width:38px;height:38px;border-radius:10px;flex-shrink:0;
+  display:grid;place-items:center;
+  background:var(--surface-2);border:1px solid var(--line);color:var(--fg);
+}
+.tgt-ico.yt{color:#ff2b2b;background:color-mix(in srgb,#ff2b2b 10%,var(--card));border-color:color-mix(in srgb,#ff2b2b 24%,var(--line))}
+.tgt-title{font-weight:650;font-size:14.5px;line-height:1.3}
+.tgt-meta{font-size:12.5px;color:var(--mut);margin-top:2px;word-break:break-word}
+.row{display:inline-flex;gap:8px;align-items:center;flex-shrink:0}
 
 .up-card{margin-bottom:12px}
 .up-head{display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap}
@@ -222,6 +319,7 @@ tr.grp .mut{font-weight:400;margin-left:6px;font-size:12px}
   animation:shimmer 2.1s infinite;
 }
 @keyframes shimmer{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
+.subbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:0 0 10px}
 
 .chips{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .chip{display:inline-flex;align-items:center;gap:6px}
@@ -253,23 +351,135 @@ a.tag:hover{text-decoration:none;filter:brightness(1.06)}
   border-radius:var(--radius-sm);padding:5px 9px;color-scheme:light dark;
   box-shadow:var(--shadow-sm);
 }
+.selbar{
+  display:flex;align-items:center;flex-wrap:wrap;gap:10px;
+  background:color-mix(in srgb,var(--acc) 10%,var(--card));
+  border:1px solid color-mix(in srgb,var(--acc) 36%,var(--line));
+  border-radius:10px;padding:9px 14px;margin-bottom:10px;
+  box-shadow:var(--shadow-sm);
+}
+
+/* Toast */
+.toast{
+  position:fixed;left:50%;bottom:24px;z-index:60;
+  transform:translateX(-50%);
+  display:none;align-items:center;gap:9px;
+  background:var(--fg);color:var(--bg);
+  padding:10px 16px;border-radius:999px;
+  font-size:13px;font-weight:500;
+  box-shadow:var(--shadow-lg);
+  max-width:calc(100vw - 32px);
+}
+.toast.show{display:inline-flex}
+.toast .t-dot{width:8px;height:8px;border-radius:50%;background:var(--ok);flex-shrink:0}
+.toast.bad .t-dot{background:var(--rec)}
+
+/* Dialogs */
+.ov{
+  position:fixed;inset:0;z-index:50;
+  background:rgba(12,12,11,.55);
+  backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);
+  display:none;align-items:center;justify-content:center;padding:18px;
+}
+.ov.open{display:flex}
+.ov.solid{background:var(--bg);backdrop-filter:none;-webkit-backdrop-filter:none}
+.dlg{
+  background:var(--card);border:1px solid var(--line);border-radius:var(--radius-lg);
+  padding:22px 24px;width:560px;max-width:100%;max-height:calc(100vh - 36px);overflow:auto;
+  box-shadow:var(--shadow-lg);
+  animation:dlg-in .18s cubic-bezier(.22,1,.36,1);
+}
+.dlg.sm-dlg{width:420px}
+@keyframes dlg-in{from{opacity:0;transform:translateY(8px) scale(.98)}to{opacity:1;transform:none}}
+.dlg-hd{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:6px}
+.dlg h3{margin:0;font-size:18px;font-weight:700;letter-spacing:-.02em}
+.dlg p{margin:4px 0 12px}
+.dlg .acts{display:flex;gap:8px;justify-content:flex-end;align-items:center;margin-top:18px;flex-wrap:wrap}
+.mini-wrap{border:1px solid var(--line);border-radius:10px;overflow:hidden;margin:10px 0;max-height:220px;overflow-y:auto}
+.mini{font-size:13px}
+.mini td{padding:8px 12px}
+.warn-box{
+  display:flex;gap:9px;align-items:flex-start;
+  background:color-mix(in srgb,var(--warn) 13%,var(--card));
+  border:1px solid color-mix(in srgb,var(--warn) 42%,var(--line));
+  border-radius:10px;padding:10px 12px;margin-top:12px;font-size:13px;
+}
+.err{
+  background:color-mix(in srgb,var(--rec) 9%,var(--card));
+  border:1px solid color-mix(in srgb,var(--rec) 26%,var(--line));
+  border-radius:10px;padding:10px 12px;font-size:12.5px;font-family:var(--mono);
+  line-height:1.5;margin-bottom:12px;word-break:break-word;
+}
+.ck{display:flex;gap:8px;align-items:center;margin-top:12px;font-size:13.5px;cursor:pointer;user-select:none}
+.opt{
+  display:flex;gap:11px;align-items:flex-start;
+  border:1px solid var(--line);border-radius:11px;padding:12px 13px;margin-top:9px;
+  cursor:pointer;background:var(--card);
+  transition:border-color .15s,background .15s,box-shadow .15s;
+}
+.opt:hover{border-color:var(--line-strong);background:var(--surface-2)}
+.opt.on{
+  border-color:var(--acc);
+  background:color-mix(in srgb,var(--acc) 7%,var(--card));
+  box-shadow:0 0 0 1px color-mix(in srgb,var(--acc) 35%,transparent);
+}
+.opt.dis{opacity:.55;cursor:not-allowed}
+.opt input[type="radio"]{margin-top:3px;flex-shrink:0}
+.opt select{
+  margin-top:8px;font:inherit;font-size:13px;color:var(--fg);
+  background:var(--card);border:1px solid var(--line-strong);
+  border-radius:7px;padding:5px 8px;max-width:100%;
+}
+.opt select:disabled{opacity:.5;cursor:not-allowed}
+
+.steps{list-style:none;padding:0;margin:10px 0;counter-reset:step}
+.steps li{position:relative;padding-left:34px;margin:14px 0}
+.steps li:before{
+  counter-increment:step;content:counter(step);
+  position:absolute;left:0;top:1px;width:22px;height:22px;border-radius:50%;
+  background:color-mix(in srgb,var(--acc) 14%,var(--card));
+  border:1px solid color-mix(in srgb,var(--acc) 35%,var(--line));
+  color:var(--acc);font-size:12px;font-weight:700;
+  display:grid;place-items:center;
+}
+code{
+  font-family:var(--mono);font-size:12px;
+  background:var(--surface-2);border:1px solid var(--line);
+  border-radius:5px;padding:1px 5px;
+}
+.spin{
+  display:inline-block;width:12px;height:12px;
+  border:2px solid var(--line-strong);border-top-color:var(--acc);
+  border-radius:50%;animation:r .85s linear infinite;vertical-align:-2px;margin-left:4px;
+}
+@keyframes r{to{transform:rotate(360deg)}}
 
 @media(max-width:720px){
-  main{padding:0 12px 48px}
+  main{padding:0 12px 84px}
   .topbar{margin:0 -12px 16px;padding:10px 12px}
   .tiles{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
   .tiles .tile:last-child:nth-child(odd){grid-column:1/-1}
   .tile{padding:11px 12px}.tile .v{font-size:20px}
   .cards{grid-template-columns:1fr}
-  th,td{padding:8px 9px}
-  .ell{max-width:210px}
+  .bar2 .in{flex:1 1 100%;min-width:0}.bar2 .grow{display:none}
+  .hide-m{display:none}
+  th,td{padding:8px 7px}
+  #ch-table th,#ch-table td{padding:8px 5px}
+  #ch-table .sw{width:32px;height:19px}
+  #ch-table .sw:after{width:13px;height:13px;top:3px;left:3px}
+  #ch-table .sw[aria-checked="true"]:after{transform:translateX(13px)}
+  #ch-table .btn.sm{padding:4px 7px;font-size:11.5px}
+  .ell{max-width:190px}
+  .targets{grid-template-columns:1fr}
+  .tgt{flex-wrap:wrap}
+  .dlg{padding:18px 16px}
 }
 @media(prefers-reduced-motion:reduce){
-  .dot.rec,.bar i:after{animation:none}
+  .dot.rec,.bar i:after,.spin,.dlg{animation:none}
   *{transition:none!important}
 }
 </style></head><body><main>
-<div class="topbar">
+<div class="topbar" id="topbar">
 <header>
   <span class="brand">
     <span class="brand-mark" aria-hidden="true">
@@ -281,12 +491,16 @@ a.tag:hover{text-decoration:none;filter:brightness(1.06)}
   <span id="tgt" class="chips"></span>
   <span id="upd" class="mut num sm-t"></span>
   <span class="grow"></span>
+  <span id="ctl-pill" class="pill ctl" hidden><span class="dot" style="background:var(--acc)"></span>Control mode</span>
+  <button type="button" class="btn ghost sm" id="signin-btn" hidden>Sign in</button>
+  <button type="button" class="btn ghost sm" id="logout-btn" hidden>Log out</button>
   <button type="button" class="icon-btn" id="theme-btn" title="Switch light / dark theme" aria-label="Switch theme">
     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
   </button>
 </header>
 </div>
 
+<div id="app">
 <div class="tiles">
   <div class="tile" id="tile-rec">
     <div class="k">Recording <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg></div>
@@ -312,8 +526,43 @@ a.tag:hover{text-decoration:none;filter:brightness(1.06)}
 </div>
 
 <h2>Recording</h2><div id="recs"></div>
-<h2>Other channels</h2><div class="other-wrap"><div id="others" class="chips"></div></div>
+
+<!-- Read-only channels section -->
+<section id="sec-others">
+  <h2>Other channels</h2>
+  <div class="other-wrap"><div id="others" class="chips"></div></div>
+</section>
+
+<!-- Control mode channels section -->
+<section id="sec-channels" hidden>
+  <h2>Channels <span class="hint">changes go to channels.txt; a running watcher applies them right away</span></h2>
+  <div class="panel">
+    <form class="bar2" id="add-form">
+      <input class="in" id="add-input" placeholder="Add a channel: login or twitch.tv URL" aria-label="Add channel" autocomplete="off">
+      <label class="chk-pill"><input type="checkbox" id="add-no-upload"> upload off</label>
+      <label class="chk-pill"><input type="checkbox" id="add-no-ia"> IA off</label>
+      <label class="chk-pill"><input type="checkbox" id="add-no-youtube"> YouTube off</label>
+      <button type="submit" class="btn" id="add-btn">Add</button>
+      <span class="grow"></span>
+      <span class="cfg-note" id="cfg-note"></span>
+    </form>
+    <div class="table-wrap">
+      <table id="ch-table">
+        <thead><tr><th>Channel</th><th class="hide-m">Now</th><th class="c">upload</th><th class="c">IA</th><th class="c">YouTube</th><th class="hide-m">Uploads to</th><th></th></tr></thead>
+        <tbody id="ch-body"></tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<!-- Control mode upload targets section -->
+<section id="sec-targets" hidden>
+  <h2>Upload targets</h2>
+  <div class="targets" id="targets-cards"></div>
+</section>
+
 <h2>Uploads</h2><div id="upload"></div>
+
 <h2>Files on disk</h2>
 <div class="filters">
   <select id="f-ch" aria-label="Channel"><option value="">All channels</option></select>
@@ -321,8 +570,101 @@ a.tag:hover{text-decoration:none;filter:brightness(1.06)}
   <label class="mut">To <input type="date" id="f-to"></label>
   <span id="f-sum" class="mut num sm-t"></span>
 </div>
+<div class="selbar" id="selbar" hidden>
+  <b id="sel-cnt">0 selected</b><span class="mut num" id="sel-sz"></span>
+  <span class="grow"></span>
+  <button type="button" class="btn ghost sm" id="clear-sel">Clear</button>
+  <button type="button" class="btn danger sm" id="del-btn">Delete…</button>
+</div>
 <div id="files"></div>
+
+<!-- Control mode activity section -->
+<section id="sec-activity" hidden>
+  <h2>Activity <span class="hint">every change made from this page; also in twrec.log</span></h2>
+  <div id="activity"></div>
+</section>
+
 <h2>History</h2><div id="hist"></div>
+</div>
+
+<!-- Toast -->
+<div class="toast" id="toast" role="status" aria-live="polite"><span class="t-dot"></span><span id="toast-msg"></span></div>
+
+<!-- Login dialog -->
+<div class="ov" id="d-login" role="dialog" aria-modal="true" aria-labelledby="t-login"><div class="dlg sm-dlg">
+  <div class="dlg-hd"><h3 id="t-login">twrec</h3><button type="button" class="icon-btn close-dlg" id="login-close" aria-label="Close">✕</button></div>
+  <p class="mut" id="login-desc">This page can make changes. Enter the control token to continue<span id="login-ro-wrap">,<br>or <a href="#" id="login-ro-link">view the status page read-only</a>.</span></p>
+  <div class="err" id="login-err" hidden></div>
+  <form id="login-form">
+    <input type="password" class="in" id="login-token" style="width:100%;min-width:0" placeholder="Control token" autocomplete="current-password" required>
+    <label class="ck"><input type="checkbox" id="login-remember" checked> Keep me signed in on this browser for 30 days</label>
+    <div style="margin-top:14px"><button type="submit" class="btn" id="login-submit" style="width:100%">Sign in</button></div>
+  </form>
+  <p class="mut sm-t" style="margin-top:14px;margin-bottom:0">Get the token on the machine running twrec:<br><code>twrec web-token</code> (or the link printed when the page starts)</p>
+</div></div>
+
+<!-- Remove channel confirmation dialog -->
+<div class="ov" id="d-rm" role="dialog" aria-modal="true" aria-labelledby="t-rm"><div class="dlg sm-dlg">
+  <div class="dlg-hd"><h3 id="t-rm">Remove channel?</h3><button type="button" class="icon-btn close-dlg" aria-label="Close">✕</button></div>
+  <p class="mut" id="rm-desc"></p>
+  <div class="acts"><button type="button" class="btn ghost close-dlg">Cancel</button><button type="button" class="btn danger" id="rm-confirm">Remove</button></div>
+</div></div>
+
+<!-- Delete files confirmation dialog -->
+<div class="ov" id="d-delete" role="dialog" aria-modal="true" aria-labelledby="t-del"><div class="dlg">
+  <div class="dlg-hd"><h3 id="t-del">Delete files?</h3><button type="button" class="icon-btn close-dlg" aria-label="Close">✕</button></div>
+  <p class="mut">Only the local files are deleted. Nothing on IA or YouTube is touched.</p>
+  <div class="mini-wrap"><table class="mini"><tbody id="del-list"></tbody></table></div>
+  <div class="warn-box" id="del-warn" hidden><span aria-hidden="true">⚠</span><div id="del-warn-text"></div></div>
+  <label class="ck" id="del-ack-wrap" hidden><input type="checkbox" id="del-ack"> <span id="del-ack-label">I understand that these files will never be uploaded</span></label>
+  <div class="acts"><button type="button" class="btn ghost close-dlg">Cancel</button><button type="button" class="btn danger" id="del-confirm">Delete</button></div>
+</div></div>
+
+<!-- Resolve failed remux dialog -->
+<div class="ov" id="d-resolve" role="dialog" aria-modal="true" aria-labelledby="t-res"><div class="dlg">
+  <div class="dlg-hd"><h3 id="t-res">Resolve file</h3><button type="button" class="icon-btn close-dlg" aria-label="Close">✕</button></div>
+  <p class="mut">The mp4 remux failed, so the .ts is kept and not uploaded:</p>
+  <div class="err" id="res-err"></div>
+  <label class="opt" id="opt-retry" data-how="retry" data-label="Remux again">
+    <input type="radio" name="res-how" value="retry">
+    <div><b>Remux and check it again</b><div class="mut sm-t" id="res-retry-hint">e.g. after installing or updating ffmpeg. Runs in the background; the result shows up under Activity.</div></div>
+  </label>
+  <label class="opt" id="opt-ts" data-how="upload_ts" data-label="Upload the .ts">
+    <input type="radio" name="res-how" value="upload_ts">
+    <div><b>Upload the .ts as it is</b><div class="mut sm-t">Plays everywhere the .ts does; IA and YouTube both accept it.</div></div>
+  </label>
+  <label class="opt" id="opt-use" data-how="use" data-label="Use selected mp4">
+    <input type="radio" name="res-how" value="use">
+    <div style="min-width:0;flex:1"><b>Use an mp4 I made</b>
+      <div class="mut sm-t">Put it in <code id="res-dir"></code> first, then pick it: <button type="button" class="btn ghost sm" id="res-refresh" style="margin-left:6px;padding:2px 8px">Refresh</button></div>
+      <select id="res-mp4" disabled></select>
+      <div class="mut sm-t" style="margin-top:6px">Only checked to have video and audio: you must make sure it is complete.</div>
+    </div>
+  </label>
+  <div class="acts"><button type="button" class="btn ghost close-dlg">Cancel</button><button type="button" class="btn" id="res-submit">Resolve</button></div>
+</div></div>
+
+<!-- YouTube OAuth dialog -->
+<div class="ov" id="d-auth" role="dialog" aria-modal="true" aria-labelledby="t-auth"><div class="dlg">
+  <div class="dlg-hd"><h3 id="t-auth">Authorize YouTube</h3><button type="button" class="icon-btn close-dlg" aria-label="Close">✕</button></div>
+  <div class="err" id="auth-err" hidden></div>
+  <ol class="steps" id="auth-steps">
+    <li><b>Open Google and allow access</b> with the account of your YouTube channel.
+      <div style="margin-top:8px"><a class="btn" id="auth-open-link" href="#" target="_blank" rel="noopener noreferrer">Open Google sign-in ↗</a></div>
+    </li>
+    <li><b>Come back here.</b> If this page and twrec run on the same computer, that is all: it finishes by itself.</li>
+    <li><b>On another computer</b>, the last page (<code id="auth-redir">http://127.0.0.1:…</code>) will not load. Copy its address and paste it here:
+      <input class="in" id="auth-url-in" style="width:100%;min-width:0;margin-top:8px;font-family:var(--mono);font-size:12px" placeholder="http://127.0.0.1:…/?state=…&code=…" autocomplete="off">
+    </li>
+  </ol>
+  <div class="acts">
+    <span class="mut sm-t" id="auth-status">Starting…<span class="spin"></span></span>
+    <span class="grow"></span>
+    <button type="button" class="btn ghost close-dlg">Cancel</button>
+    <button type="button" class="btn" id="auth-finish" disabled>Finish</button>
+  </div>
+</div></div>
+
 </main><script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -335,8 +677,9 @@ const D=t=>{if(t==null||!Number.isFinite(t))return"–";const d=new Date(t*1000)
 const ST={held:["Not uploading",""],uploaded:["Uploaded","ok"],ready:["Queued","wait"],queued:["Queued","wait"],remuxing:["Remuxing","wait"],uploading:["Uploading","wait"],failed:["Failed","bad"],attention:["Needs attention","bad"],recording:["Recording","wait"]};
 const samples=Object.create(null);
 const TLABEL=Object.assign(Object.create(null),{ia:"IA",youtube:"YouTube"});
+const SWLABEL={upload:"upload",ia:"IA",youtube:"YouTube"};
 
-// Theme preference (optional override over system preference)
+// Theme preference
 const root=document.documentElement;
 try{const saved=localStorage.getItem("twrec-theme");if(saved==="light"||saved==="dark")root.dataset.theme=saved}catch(e){}
 $("theme-btn").addEventListener("click",()=>{
@@ -346,11 +689,146 @@ $("theme-btn").addEventListener("click",()=>{
   try{localStorage.setItem("twrec-theme",next)}catch(e){}
 });
 
-// The channel's own switches that are off (twrec set-upload or channels.txt); "upload" is the master switch
+// Session & global state
+let sess={control:false,public_view:true,logged_in:false,csrf:null};
+let lastState=null;
+let files=null;
+const selected=new Set(); // "login\0file"
+let toastTimer=null;
+let stateTimer=null,filesTimer=null,actTimer=null;
+let ytFlowId=null,ytPollTimer=null;
+let pendingRm=null,pendingRes=null;
+
+const isCtl=()=>sess.control&&sess.logged_in;
+const fileKey=(login,file)=>login+"\0"+file;
+
+function showToast(msg,ok=true){
+  const el=$("toast");
+  $("toast-msg").textContent=msg;
+  el.classList.toggle("bad",!ok);
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer=setTimeout(()=>el.classList.remove("show"),4500);
+}
+
+function openDlg(id){
+  document.querySelectorAll(".ov").forEach(o=>{o.classList.toggle("open",o.id===id)});
+}
+function closeDlg(){
+  if($("d-login").classList.contains("open")&&$("d-login").classList.contains("solid"))return;
+  if($("d-auth").classList.contains("open"))cancelYtAuth();
+  document.querySelectorAll(".ov").forEach(o=>o.classList.remove("open"));
+}
+document.querySelectorAll(".close-dlg").forEach(b=>b.addEventListener("click",closeDlg));
+document.querySelectorAll(".ov").forEach(o=>o.addEventListener("click",e=>{if(e.target===o&&!o.classList.contains("solid"))closeDlg()}));
+addEventListener("keydown",e=>{if(e.key==="Escape")closeDlg()});
+
+async function apiPost(path,body){
+  const headers={"Content-Type":"application/json"};
+  if(sess.csrf)headers["X-Twrec-CSRF"]=sess.csrf;
+  const r=await fetch(path,{method:"POST",credentials:"same-origin",headers,body:JSON.stringify(body||{})});
+  let data={ok:false,message:"HTTP "+r.status};
+  try{data=await r.json()}catch(e){}
+  if(r.status===401&&path!=="api/login"&&path!=="/api/login"){
+    sess.logged_in=false;sess.csrf=null;
+    applySessionUI();
+    showToast("Session expired — please sign in again",false);
+    openLoginDlg();
+  }
+  return{status:r.status,data};
+}
+
+function openLoginDlg(errMsg=""){
+  const solid=sess.control&&!sess.public_view&&!sess.logged_in;
+  $("d-login").classList.toggle("solid",solid);
+  $("login-close").hidden=solid;
+  $("login-ro-wrap").hidden=solid;
+  $("login-err").hidden=!errMsg;
+  $("login-err").textContent=errMsg;
+  $("login-token").value="";
+  openDlg("d-login");
+  setTimeout(()=>$("login-token").focus(),30);
+}
+
+function applySessionUI(){
+  const ctl=isCtl();
+  const blocked=sess.control&&!sess.public_view&&!sess.logged_in;
+  $("app").hidden=blocked;
+  $("topbar").hidden=blocked;
+  $("ctl-pill").hidden=!ctl;
+  $("logout-btn").hidden=!ctl;
+  $("signin-btn").hidden=!(sess.control&&!sess.logged_in&&sess.public_view);
+  $("sec-others").hidden=ctl;
+  $("sec-channels").hidden=!ctl;
+  $("sec-targets").hidden=!ctl;
+  $("sec-activity").hidden=!ctl;
+  if(!ctl){
+    selected.clear();
+    $("selbar").hidden=true;
+  }
+  if(blocked){
+    openLoginDlg();
+  }else if($("d-login").classList.contains("open")&&ctl){
+    $("d-login").classList.remove("solid","open");
+  }
+  if(lastState)renderState(lastState);
+  if(files)drawFiles();
+  if(ctl)tickActivity();
+}
+
+async function loadSession(){
+  try{
+    const r=await fetch("api/session",{cache:"no-store",credentials:"same-origin"});
+    if(r.ok)sess=await r.json();
+  }catch(e){}
+  applySessionUI();
+  if(location.hash==="#login-invalid"){
+    history.replaceState(null,"",location.pathname+location.search);
+    if(sess.control&&!sess.logged_in)openLoginDlg("That sign-in link has expired or was already used.");
+  }else if(location.hash==="#login"&&sess.control&&!sess.logged_in){
+    history.replaceState(null,"",location.pathname+location.search);
+    openLoginDlg();
+  }
+}
+
+$("signin-btn").addEventListener("click",()=>openLoginDlg());
+$("login-ro-link").addEventListener("click",e=>{e.preventDefault();closeDlg()});
+$("login-form").addEventListener("submit",async e=>{
+  e.preventDefault();
+  const btn=$("login-submit");
+  btn.disabled=true;
+  $("login-err").hidden=true;
+  try{
+    const{data}=await apiPost("api/login",{token:$("login-token").value,remember:$("login-remember").checked});
+    if(!data.ok){
+      $("login-err").textContent=data.message||"Sign-in failed";
+      $("login-err").hidden=false;
+      $("login-token").select();
+      return;
+    }
+    sess.logged_in=true;
+    sess.csrf=data.csrf;
+    $("d-login").classList.remove("solid","open");
+    applySessionUI();
+    showToast("Signed in to control mode");
+    refreshNow();
+  }catch(err){
+    $("login-err").textContent="Connection failed";
+    $("login-err").hidden=false;
+  }finally{btn.disabled=false}
+});
+
+$("logout-btn").addEventListener("click",async()=>{
+  await apiPost("api/logout",{});
+  sess.logged_in=false;sess.csrf=null;
+  applySessionUI();
+  showToast("Signed out");
+});
+
+// Tags & formatting helpers
 const SW=c=>(c.off||[]).map(n=>n==="upload"?`<span class="tag" title="Master upload switch off for this channel: recorded and kept locally">Upload off</span>`
-  :`<span class="tag" title="Not uploaded to ${esc(TLABEL[n]||n)} (twrec set-upload ${esc(n)} on to turn it back on)">${esc(TLABEL[n]||n)} off</span>`).join("");
+  :`<span class="tag" title="Not uploaded to ${esc(TLABEL[n]||n)}">${esc(TLABEL[n]||n)} off</span>`).join("");
 const M=s=>{if(!Number.isFinite(s)||s<=0)return"now";return s<3600?Math.ceil(s/60)+" min":(s/3600).toFixed(1)+" h"};
-// One upload target of a file: queued / uploading / failed / uploaded (verifying) / ✓ (verified) / problem
 const TS={pending:["queued","wait"],uploading:["uploading","wait"],failed:["failed","bad"],done:["uploaded","ok"]};
 function TG(t){
   let[l,c]=TS[t.status]||[String(t.status??""),""];
@@ -364,122 +842,645 @@ function TG(t){
 }
 const TGS=a=>a&&a.length?`<span class="chips" style="display:inline-flex">${a.map(TG).join("")}</span>`:"";
 const TERR=a=>(a||[]).filter(t=>t.error||t.problem).map(t=>`<div class="mut ell err-line" title="${esc(t.problem||t.error)}">${esc(t.label)}: ${esc(t.problem||t.error)}</div>`).join("");
-// Rate over a sliding window: streamlink writes a whole HLS segment (~2-6 s of video) at once,
-// so two consecutive 2 s polls often see no growth. Averaging over `win` seconds smooths that out.
+
 function rate(key,val,now,win=30,min=8){
   let a=samples[key];
   if(!a||val<a[a.length-1][1])a=samples[key]=[];
   a.push([now,val]);while(a.length>2&&now-a[1][0]>=win)a.shift();
   const[t0,v0]=a[0],dt=now-t0;return dt>=min?(val-v0)/dt:null;
 }
-async function tick(){
-  try{
-    const r=await fetch("api/state",{cache:"no-store"});
-    if(!r.ok)throw new Error("HTTP "+r.status);
-    const s=await r.json();
-    const now=s.now;
-    const recs=s.channels.filter(c=>c.recording),others=s.channels.filter(c=>!c.recording);
-    let wsum=0,wany=false;
-    recs.forEach(c=>{const rt=rate("w:"+c.login,c.bytes,now);c.rate=rt;if(rt!=null){wsum+=rt;wany=true}});
-    const rx=s.net?rate("rx",s.net[0],now,10,2):null,tx=s.net?rate("tx",s.net[1],now,10,2):null;
-    let ur=null;if(s.upload&&s.upload.total){ur=rate("u:"+s.upload.file,s.upload.sent,now,10,2)}
-    s.targets.forEach(t=>{TLABEL[t.target]=t.label});
-    const tg=s.targets.map(t=>t.problem?`<span title="${esc(t.problem)}">${esc(t.label)} waiting</span>`:esc(t.label)).join(", ");
-    const run=$("run");
-    run.classList.toggle("warn",Boolean(s.stopping));
-    run.innerHTML=s.stopping?`<span class="dot" style="background:var(--warn)"></span>Stopping · waiting for ${esc((s.stopping.waiting||[]).join(", ")||"twrec to exit")} (${Math.max(0,Math.round(now-s.stopping.since))} s)`
-      :s.running?`<span class="dot on"></span>Watching · ${s.upload_enabled&&s.targets.length?"Uploading to "+tg:s.upload_master?"Uploads off":"Uploads off (upload = false in config.toml)"}`:`<span class="dot"></span>Watcher not running`;
-    $("tgt").innerHTML=s.targets.filter(t=>t.problem).map(t=>`<span class="pill warn" title="Files for ${esc(t.label)} wait until this is fixed"><span class="dot" style="background:var(--warn)"></span>${esc(t.label)}: ${esc(t.problem)}</span>`).join("");
-    $("upd").textContent=s.running&&s.last_check_ago!=null?`Last check ${Math.max(0,Math.round(s.last_check_ago))}s ago`:"";
-    $("tile-rec").classList.toggle("accent-rec",recs.length>0);
-    $("t-rec").innerHTML=`${recs.length} <span class="mut" style="font-size:15px;font-weight:500">/ ${s.channels.length}</span>`;
-    $("t-write").textContent=recs.length?(wany?B(wsum)+"/s":"…"):"–";
-    $("t-rx").textContent=R(rx);$("t-tx").textContent=R(tx);
-    $("t-disk").textContent=s.disk?B(s.disk.free):"–";
-    const dbar=$("t-disk-bar"),dfill=$("t-disk-fill");
-    if(s.disk&&s.disk.total>0){
-      const usedPct=Math.max(0,Math.min(100,100*(1-s.disk.free/s.disk.total)));
-      const freePct=100-usedPct;
-      dbar.style.display="block";
-      dbar.title=`${B(s.disk.free)} free of ${B(s.disk.total)}`;
-      dbar.className="mini-bar"+(freePct<5?" bad":freePct<15?" warn":"");
-      dfill.style.width=usedPct.toFixed(1)+"%";
-    }else{dbar.style.display="none"}
-    $("recs").innerHTML=recs.length?`<div class="cards">${recs.map(c=>`<div class="card">
-      <div class="top"><span class="name"><span class="rec-badge"><span class="dot rec"></span>REC</span>${esc(c.name)}</span><span class="chip">${c.game?`<span class="game-pill">${esc(c.game)}</span>`:""}${SW(c)}</span></div>
-      <div class="title" title="${esc(c.title)}">${esc(c.title)||`<span class="mut">Untitled stream</span>`}</div>
-      <div class="kv">
-        <div><div class="k">Recorded</div><div class="v num">${T(c.rec_elapsed)}</div></div>
-        <div><div class="k">Live for</div><div class="v num">${T(c.live_elapsed)}</div></div>
-        <div><div class="k">Write</div><div class="v num">${c.rate!=null?B(c.rate)+"/s":"…"}</div></div>
-        <div><div class="k">Segment</div><div class="v num">${B(c.seg_bytes)}</div></div>
-        <div><div class="k">Segment time</div><div class="v num">${T(c.seg_elapsed)}</div></div>
-        <div><div class="k">Bitrate</div><div class="v num">${c.rate!=null?R(c.rate):"…"}</div></div>
-      </div>${c.segments>1?`<div class="mut sm-t" style="margin-top:8px">Segments overlapping</div>`:""}</div>`).join("")}</div>`:`<div class="empty">Nothing recording right now</div>`;
-    $("others").innerHTML=others.map(c=>`<span class="chip"><span class="tag ${c.live?"wait":""}">${c.live?"● ":""}${esc(c.login)}${c.live?" · waiting to record":""}</span>${SW(c)}</span>`).join("")||`<span class="mut">None</span>`;
-    let u="";
-    if(s.upload&&s.upload.total>0){
-      const p=Math.max(0,Math.min(100,100*s.upload.sent/s.upload.total));
-      const to=s.upload.target==="ia"?`IA <a href="https://archive.org/details/${encodeURIComponent(s.upload.identifier||"")}" target="_blank" rel="noopener noreferrer">${esc(s.upload.identifier)}</a>`:`<span class="tag wait">${esc(s.upload.label)}</span>`;
-      u+=`<div class="tile up-card"><div class="up-head"><span class="up-file"><span>${esc(s.upload.file)}</span><span class="mut">→</span>${to}</span><span class="num sm-t"><b style="color:var(--fg)">${p.toFixed(1)}%</b> <span class="mut">· ${B(s.upload.sent)} / ${B(s.upload.total)} · ${ur!=null?R(ur):"…"}${ur>0?" · "+T((s.upload.total-s.upload.sent)/ur)+" left":""}</span></span></div><div class="bar"><i style="width:${p.toFixed(2)}%"></i></div></div>`;
+
+function renderChannelsControl(s){
+  const cs=s.config_switches||{upload:s.upload_master,ia:true,youtube:false};
+  $("cfg-note").textContent=`config.toml: upload ${cs.upload?"on":"off"} · IA ${cs.ia?"on":"off"} · YouTube ${cs.youtube?"on":"off"}`;
+  const rows=s.channels||[];
+  if(!rows.length){
+    $("ch-body").innerHTML=`<tr><td colspan="7" class="mut" style="text-align:center;padding:18px">No channels yet — add one above</td></tr>`;
+    return;
+  }
+  $("ch-body").innerHTML=rows.map(c=>{
+    const sw=c.switches||{upload:!(c.off||[]).includes("upload"),ia:!(c.off||[]).includes("ia"),youtube:!(c.off||[]).includes("youtube")};
+    const nowCell=c.recording?`<span class="tag bad">● REC ${T(c.rec_elapsed)}</span>`
+      :c.live?`<span class="tag wait">● live, waiting</span>`
+      :`<span class="mut">${s.running?"offline":"–"}</span>`;
+    const mkSw=k=>{
+      const cfgOff=!cs[k];
+      const dis=cfgOff||c.in_list===false;
+      const tip=cfgOff?`${SWLABEL[k]} is off in config.toml`:(c.in_list===false?"Removed from channels.txt":"");
+      return`<td class="c"><button type="button" class="sw" role="switch" aria-checked="${sw[k]?"true":"false"}" aria-label="${esc(c.login)} ${esc(SWLABEL[k])}" data-ch="${esc(c.login)}" data-sw="${esc(k)}"${dis?" disabled":""}${tip?` title="${esc(tip)}"`:""}></button></td>`;
+    };
+    const dest=(c.targets||[]).map(t=>TLABEL[t]||t);
+    const destHtml=dest.length?esc(dest.join(", ")):`<span class="mut">nowhere (kept locally)</span>`;
+    const rmHtml=c.in_list===false?`<span class="mut sm-t">removed</span>`:`<button type="button" class="btn ghost sm rm-btn" data-ch="${esc(c.login)}">Remove</button>`;
+    return`<tr><td><b>${esc(c.login)}</b></td><td class="hide-m">${nowCell}</td>${mkSw("upload")}${mkSw("ia")}${mkSw("youtube")}<td class="hide-m">${destHtml}</td><td class="r">${rmHtml}</td></tr>`;
+  }).join("");
+}
+
+function renderTargetCards(s){
+  const cards=s.upload_targets||[];
+  const iaSvg=`<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 21h18M4 10h16M5 6l7-3 7 3M6 10v8M10 10v8M14 10v8M18 10v8"/></svg>`;
+  const ytSvg=`<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M21.58 7.19a2.5 2.5 0 0 0-1.76-1.77C18.25 5 12 5 12 5s-6.25 0-7.82.42A2.5 2.5 0 0 0 2.42 7.2 26.2 26.2 0 0 0 2 12a26.2 26.2 0 0 0 .42 4.81 2.5 2.5 0 0 0 1.76 1.77C5.75 19 12 19 12 19s6.25 0 7.82-.42a2.5 2.5 0 0 0 1.76-1.77A26.2 26.2 0 0 0 22 12a26.2 26.2 0 0 0-.42-4.81ZM10 15V9l5.2 3Z"/></svg>`;
+  $("targets-cards").innerHTML=cards.map(t=>{
+    const isYt=t.target==="youtube";
+    let tagCls="",tagTxt="off",meta="";
+    if(!t.enabled){
+      tagTxt="off";
+      meta=`Disabled in config.toml ([${esc(t.target)}] enabled = false)`;
+    }else if(t.problem){
+      tagCls="wait";tagTxt="waiting";
+      meta=esc(t.problem);
+    }else{
+      tagCls="ok";tagTxt="ready";
+      if(isYt&&t.token){
+        const ch=t.token.channel_title?`Channel “${esc(t.token.channel_title)}”`:"Authorized";
+        const dt=t.token.authorized?` · authorized <span class="nowrap num">${esc(t.token.authorized.slice(0,10))}</span>`:"";
+        meta=ch+dt;
+      }else if(!isYt){
+        meta="Ready · keys from config.toml / env";
+      }else{
+        meta="Ready";
+      }
     }
-    const q=s.queue.filter(j=>!(s.upload&&j.file===s.upload.file));
-    if(q.length)u+=`<div class="table-wrap"><table><thead><tr><th>File</th><th>Item</th><th class="r">Size</th><th>Status</th><th>Targets</th></tr></thead><tbody>${q.map(j=>{
+    let btn="";
+    if(isYt){
+      const label=t.token?"Re-authorize…":"Authorize…";
+      btn=t.has_client?`<button type="button" class="btn ghost sm yt-auth-btn">${label}</button>`
+        :`<button type="button" class="btn ghost sm" disabled title="Set client_id and client_secret in [youtube] of config.toml first">${label}</button>`;
+    }
+    return`<div class="tile tgt">
+      <div class="tgt-main">
+        <span class="tgt-ico${isYt?" yt":""}" aria-hidden="true">${isYt?ytSvg:iaSvg}</span>
+        <div><div class="tgt-title">${esc(t.label)}</div><div class="tgt-meta">${meta}</div></div>
+      </div>
+      <span class="row"><span class="tag ${tagCls}">${tagTxt}</span>${btn}</span>
+    </div>`;
+  }).join("");
+}
+
+function renderState(s){
+  const ctl=isCtl();
+  const now=s.now;
+  const recs=s.channels.filter(c=>c.recording),others=s.channels.filter(c=>!c.recording);
+  let wsum=0,wany=false;
+  recs.forEach(c=>{const rt=rate("w:"+c.login,c.bytes,now);c.rate=rt;if(rt!=null){wsum+=rt;wany=true}});
+  const rx=s.net?rate("rx",s.net[0],now,10,2):null,tx=s.net?rate("tx",s.net[1],now,10,2):null;
+  let ur=null;if(s.upload&&s.upload.total){ur=rate("u:"+s.upload.file,s.upload.sent,now,10,2)}
+  s.targets.forEach(t=>{TLABEL[t.target]=t.label});
+  const tg=s.targets.map(t=>t.problem?`<span title="${esc(t.problem)}">${esc(t.label)} waiting</span>`:esc(t.label)).join(", ");
+  const run=$("run");
+  run.classList.toggle("warn",Boolean(s.stopping));
+  run.innerHTML=s.stopping?`<span class="dot" style="background:var(--warn)"></span>Stopping · waiting for ${esc((s.stopping.waiting||[]).join(", ")||"twrec to exit")} (${Math.max(0,Math.round(now-s.stopping.since))} s)`
+    :s.running?`<span class="dot on"></span>Watching · ${s.upload_enabled&&s.targets.length?"Uploading to "+tg:s.upload_master?"Uploads off":"Uploads off (upload = false in config.toml)"}`:`<span class="dot"></span>Watcher not running`;
+  $("tgt").innerHTML=s.targets.filter(t=>t.problem).map(t=>`<span class="pill warn" title="Files for ${esc(t.label)} wait until this is fixed"><span class="dot" style="background:var(--warn)"></span>${esc(t.label)}: ${esc(t.problem)}</span>`).join("");
+  $("upd").textContent=s.running&&s.last_check_ago!=null?`Last check ${Math.max(0,Math.round(s.last_check_ago))}s ago`:"";
+  $("tile-rec").classList.toggle("accent-rec",recs.length>0);
+  $("t-rec").innerHTML=`${recs.length} <span class="mut" style="font-size:15px;font-weight:500">/ ${s.channels.length}</span>`;
+  $("t-write").textContent=recs.length?(wany?B(wsum)+"/s":"…"):"–";
+  $("t-rx").textContent=R(rx);$("t-tx").textContent=R(tx);
+  $("t-disk").textContent=s.disk?B(s.disk.free):"–";
+  const dbar=$("t-disk-bar"),dfill=$("t-disk-fill");
+  if(s.disk&&s.disk.total>0){
+    const usedPct=Math.max(0,Math.min(100,100*(1-s.disk.free/s.disk.total)));
+    const freePct=100-usedPct;
+    dbar.style.display="block";
+    dbar.title=`${B(s.disk.free)} free of ${B(s.disk.total)}`;
+    dbar.className="mini-bar"+(freePct<5?" bad":freePct<15?" warn":"");
+    dfill.style.width=usedPct.toFixed(1)+"%";
+  }else{dbar.style.display="none"}
+  $("recs").innerHTML=recs.length?`<div class="cards">${recs.map(c=>`<div class="card">
+    <div class="top"><span class="name"><span class="rec-badge"><span class="dot rec"></span>REC</span>${esc(c.name)}</span><span class="chip">${c.game?`<span class="game-pill">${esc(c.game)}</span>`:""}${SW(c)}</span></div>
+    <div class="title" title="${esc(c.title)}">${esc(c.title)||`<span class="mut">Untitled stream</span>`}</div>
+    <div class="kv">
+      <div><div class="k">Recorded</div><div class="v num">${T(c.rec_elapsed)}</div></div>
+      <div><div class="k">Live for</div><div class="v num">${T(c.live_elapsed)}</div></div>
+      <div><div class="k">Write</div><div class="v num">${c.rate!=null?B(c.rate)+"/s":"…"}</div></div>
+      <div><div class="k">Segment</div><div class="v num">${B(c.seg_bytes)}</div></div>
+      <div><div class="k">Segment time</div><div class="v num">${T(c.seg_elapsed)}</div></div>
+      <div><div class="k">Bitrate</div><div class="v num">${c.rate!=null?R(c.rate):"…"}</div></div>
+    </div>${c.segments>1?`<div class="mut sm-t" style="margin-top:8px">Segments overlapping</div>`:""}</div>`).join("")}</div>`:`<div class="empty">Nothing recording right now</div>`;
+  if(ctl){
+    renderChannelsControl(s);
+    renderTargetCards(s);
+  }else{
+    $("others").innerHTML=others.map(c=>`<span class="chip"><span class="tag ${c.live?"wait":""}">${c.live?"● ":""}${esc(c.login)}${c.live?" · waiting to record":""}</span>${SW(c)}</span>`).join("")||`<span class="mut">None</span>`;
+  }
+  let u="";
+  if(s.upload&&s.upload.total>0){
+    const p=Math.max(0,Math.min(100,100*s.upload.sent/s.upload.total));
+    const to=s.upload.target==="ia"?`IA <a href="https://archive.org/details/${encodeURIComponent(s.upload.identifier||"")}" target="_blank" rel="noopener noreferrer">${esc(s.upload.identifier)}</a>`:`<span class="tag wait">${esc(s.upload.label)}</span>`;
+    u+=`<div class="tile up-card"><div class="up-head"><span class="up-file"><span>${esc(s.upload.file)}</span><span class="mut">→</span>${to}</span><span class="num sm-t"><b style="color:var(--fg)">${p.toFixed(1)}%</b> <span class="mut">· ${B(s.upload.sent)} / ${B(s.upload.total)} · ${ur!=null?R(ur):"…"}${ur>0?" · "+T((s.upload.total-s.upload.sent)/ur)+" left":""}</span></span></div><div class="bar"><i style="width:${p.toFixed(2)}%"></i></div></div>`;
+  }
+  const q=s.queue.filter(j=>!(s.upload&&j.file===s.upload.file));
+  const failedJobs=q.filter(j=>j.view!=="attention"&&(j.targets||[]).some(t=>t.status==="failed"));
+  if(ctl&&q.length){
+    const waiting=q.filter(j=>j.view==="queued"||j.view==="remuxing"||j.view==="uploading").length;
+    const parts=[];
+    if(waiting)parts.push(`${waiting} waiting`);
+    if(failedJobs.length)parts.push(`${failedJobs.length} failed`);
+    const att=q.filter(j=>j.view==="attention").length;
+    if(att)parts.push(`${att} needs attention`);
+    const held=q.filter(j=>j.view==="held").length;
+    if(held)parts.push(`${held} held`);
+    u+=`<div class="subbar"><span class="mut sm-t">${esc(parts.join(" · "))}</span><span class="grow"></span>${failedJobs.length?`<button type="button" class="btn ghost sm" id="retry-all-btn">Retry all failed now</button>`:""}</div>`;
+  }
+  if(q.length){
+    u+=`<div class="table-wrap"><table><thead><tr><th>File</th><th class="hide-m">Item</th><th class="r">Size</th><th>Status</th><th>Targets</th>${ctl?"<th></th>":""}</tr></thead><tbody>${q.map(j=>{
       const[l,c]=ST[j.view]||[String(j.view??""),""];
-      return`<tr><td class="ell" title="${esc(j.file)}">${esc(j.file)}</td><td class="mut">${esc(j.identifier||"")}</td><td class="r num">${B(j.size)}</td><td><span class="tag ${safeCls(c)}">${esc(l)}</span>${j.error?`<div class="mut ell err-line" title="${esc(j.error)}">${esc(j.error)}</div>`:""}</td><td>${TGS(j.targets)}${TERR(j.targets)}</td></tr>`;
+      const hasFail=j.view!=="attention"&&(j.targets||[]).some(t=>t.status==="failed");
+      let act="";
+      if(ctl){
+        if(j.view==="attention")act=`<td class="r"><button type="button" class="btn sm res-btn" data-login="${esc(j.login)}" data-file="${esc(j.file)}">Resolve…</button></td>`;
+        else if(hasFail)act=`<td class="r"><button type="button" class="btn sm retry-btn" data-login="${esc(j.login)}" data-file="${esc(j.file)}">Retry now</button></td>`;
+        else act=`<td></td>`;
+      }
+      return`<tr><td class="ell" title="${esc(j.file)}">${esc(j.file)}</td><td class="hide-m mut">${esc(j.identifier||"")}</td><td class="r num">${B(j.size)}</td><td><span class="tag ${safeCls(c)}">${esc(l)}</span>${j.error?`<div class="mut ell err-line" title="${esc(j.error)}">${esc(j.error)}</div>`:""}</td><td>${TGS(j.targets)}${TERR(j.targets)}</td>${act}</tr>`;
     }).join("")}</tbody></table></div>`;
-    if(s.derive.length)u+=`<div class="mut sm-t" style="margin-top:8px">Awaiting derive: ${s.derive.map(esc).join(", ")}</div>`;
-    $("upload").innerHTML=u||`<div class="empty">No files waiting to upload</div>`;
-    $("hist").innerHTML=s.history.length?`<div class="table-wrap"><table><thead><tr><th>Ended</th><th>Channel</th><th>Title</th><th class="r">Duration</th><th class="r">Size</th><th class="r">Avg</th><th>Upload</th></tr></thead><tbody>${s.history.map(h=>{
-      const[l,c]=ST[h.upload]||["–",""];
-      return`<tr><td class="num mut">${D(h.end)}</td><td><b>${esc(h.login)}</b></td><td class="ell" title="${esc(h.title)}">${esc(h.title)}<div class="mut ell sm-t">${esc(h.file)}</div></td><td class="r num">${T(h.duration)}</td><td class="r num">${B(h.size)}</td><td class="r num">${h.duration?R(h.size/h.duration):"–"}</td><td>${h.targets&&h.targets.length&&h.upload!=="attention"?TGS(h.targets):`<span class="tag ${safeCls(c)}" title="${esc(h.error||"")}">${esc(l)}</span>`}</td></tr>`;
-    }).join("")}</tbody></table></div>`:`<div class="empty">No history yet (only recordings finished by this version are logged)</div>`;
+  }
+  if(s.derive.length)u+=`<div class="mut sm-t" style="margin-top:8px">Awaiting derive: ${s.derive.map(esc).join(", ")}</div>`;
+  $("upload").innerHTML=u||`<div class="empty">No files waiting to upload</div>`;
+  $("hist").innerHTML=s.history.length?`<div class="table-wrap"><table><thead><tr><th>Ended</th><th>Channel</th><th>Title</th><th class="r">Duration</th><th class="r">Size</th><th class="r">Avg</th><th>Upload</th></tr></thead><tbody>${s.history.map(h=>{
+    const[l,c]=ST[h.upload]||["–",""];
+    return`<tr><td class="num mut">${D(h.end)}</td><td><b>${esc(h.login)}</b></td><td class="ell" title="${esc(h.title)}">${esc(h.title)}<div class="mut ell sm-t">${esc(h.file)}</div></td><td class="r num">${T(h.duration)}</td><td class="r num">${B(h.size)}</td><td class="r num">${h.duration?R(h.size/h.duration):"–"}</td><td>${h.targets&&h.targets.length&&h.upload!=="attention"?TGS(h.targets):`<span class="tag ${safeCls(c)}" title="${esc(h.error||"")}">${esc(l)}</span>`}</td></tr>`;
+  }).join("")}</tbody></table></div>`:`<div class="empty">No history yet (only recordings finished by this version are logged)</div>`;
+}
+
+async function tick(){
+  clearTimeout(stateTimer);
+  if(sess.control&&!sess.public_view&&!sess.logged_in){
+    stateTimer=setTimeout(tick,2000);
+    return;
+  }
+  try{
+    const r=await fetch("api/state",{cache:"no-store",credentials:"same-origin"});
+    if(r.status===401){
+      sess.logged_in=false;sess.csrf=null;applySessionUI();
+      return;
+    }
+    if(!r.ok)throw new Error("HTTP "+r.status);
+    lastState=await r.json();
+    renderState(lastState);
   }catch(e){
     $("upd").textContent="Connection failed, retrying…";
   }finally{
-    setTimeout(tick,2000);
+    stateTimer=setTimeout(tick,2000);
   }
 }
-// Files on disk: same list and states as `twrec files`. Polled less often because it scans the disk.
+
+// Files on disk
 const FC={recording:"wait",remuxing:"wait",uploading:"wait",queued:"wait",failed:"bad",attention:"bad",missing:"bad","uploaded, problem":"bad"};
-let files=null;
+
+function filteredFiles(){
+  if(!files)return[];
+  const cur=$("f-ch").value,from=$("f-from").value,to=$("f-to").value;
+  return files.filter(f=>(!cur||f.login===cur)&&(!from||f.date>=from)&&(!to||f.date<=to));
+}
+
+function updateSelectionBar(){
+  if(!isCtl()||!files){$("selbar").hidden=true;return}
+  const byKey=new Map(files.map(f=>[fileKey(f.login,f.file),f]));
+  for(const k of [...selected]){
+    const f=byKey.get(k);
+    if(!f||f.busy)selected.delete(k);
+  }
+  const list=filteredFiles();
+  const selectable=list.filter(f=>!f.busy);
+  const pickedVisible=selectable.filter(f=>selected.has(fileKey(f.login,f.file)));
+  const selAll=$("sel-all");
+  if(selAll){
+    selAll.checked=selectable.length>0&&pickedVisible.length===selectable.length;
+    selAll.indeterminate=pickedVisible.length>0&&pickedVisible.length<selectable.length;
+  }
+  const pickedAll=[...selected].map(k=>byKey.get(k)).filter(Boolean);
+  $("selbar").hidden=pickedAll.length===0;
+  if(pickedAll.length){
+    const total=pickedAll.reduce((n,f)=>n+(f.size||0),0);
+    $("sel-cnt").textContent=`${pickedAll.length} selected`;
+    $("sel-sz").textContent=`· ${B(total)}`;
+    $("del-btn").textContent=`Delete ${pickedAll.length} file${pickedAll.length===1?"":"s"}…`;
+  }
+}
+
 function drawFiles(){
   if(!files)return;
+  const ctl=isCtl();
   const sel=$("f-ch"),logins=[...new Set(files.map(f=>f.login))],cur=sel.value;
-  if(cur&&!logins.includes(cur))logins.push(cur); // keep the chosen filter even if its last file is gone
+  if(cur&&!logins.includes(cur))logins.push(cur);
   const key=logins.join("\0");
   if(sel.dataset.key!==key){
     sel.dataset.key=key;
     sel.innerHTML=`<option value="">All channels</option>`+logins.map(l=>`<option value="${esc(l)}">${esc(l)}</option>`).join("");
     sel.value=cur;
   }
-  const from=$("f-from").value,to=$("f-to").value;
-  const list=files.filter(f=>(!cur||f.login===cur)&&(!from||f.date>=from)&&(!to||f.date<=to));
+  const list=filteredFiles();
   const sum=a=>`${a.length} file${a.length===1?"":"s"} · ${B(a.reduce((n,f)=>n+f.size,0))}`;
   $("f-sum").textContent=sum(list);
   const groups=new Map();
   list.forEach(f=>{let g=groups.get(f.login);if(!g){g=[];groups.set(f.login,g)}g.push(f)});
-  $("files").innerHTML=list.length?`<div class="table-wrap scroll"><table><thead><tr><th>Date</th><th>File</th><th class="r">Size</th><th>Status</th><th>Item</th></tr></thead><tbody>${[...groups.entries()].map(([login,a])=>
-    `<tr class="grp"><td colspan="5">${esc(login)} <span class="mut num">${sum(a)}</span></td></tr>`+a.map(f=>{
+  const cols=ctl?7:5;
+  $("files").innerHTML=list.length?`<div class="table-wrap scroll"><table id="files-table"><thead><tr>${ctl?`<th style="width:36px"><input type="checkbox" id="sel-all" aria-label="Select all files"></th>`:""}<th>Date</th><th>File</th><th class="r">Size</th><th>Status</th><th class="${ctl?"hide-m":""}">Item</th>${ctl?"<th></th>":""}</tr></thead><tbody>${[...groups.entries()].map(([login,a])=>
+    `<tr class="grp"><td colspan="${cols}">${esc(login)} <span class="mut num">${sum(a)}</span></td></tr>`+a.map(f=>{
       const up=String(f.status||"").startsWith("uploaded"),c=safeCls(FC[f.status]||(up?"ok":""));
       const item=up&&f.identifier?`<a href="https://archive.org/details/${encodeURIComponent(f.identifier)}" target="_blank" rel="noopener noreferrer">${esc(f.identifier)}</a>`:`<span class="mut">${esc(f.identifier)}</span>`;
-      return`<tr><td class="num">${esc(f.date)}</td><td class="ell" title="${esc(f.file)}">${esc(f.file)}</td><td class="r num">${B(f.size)}</td><td><span class="chips"><span class="tag ${c}">${esc(f.status)}</span>${TGS(f.targets)}</span>${f.error?`<div class="mut ell err-line" title="${esc(f.error)}">${esc(f.error)}</div>`:""}${TERR(f.targets)}</td><td>${item}</td></tr>`;
+      const k=fileKey(f.login,f.file);
+      const isSel=ctl&&!f.busy&&selected.has(k);
+      const ckCell=ctl?`<td><input type="checkbox" class="f-ck" data-login="${esc(f.login)}" data-file="${esc(f.file)}"${isSel?" checked":""}${f.busy?` disabled title="Cannot select while ${esc(f.status)}"`:""} aria-label="Select ${esc(f.file)}"></td>`:"";
+      let actCell="";
+      if(ctl){
+        const hasFail=f.status!=="attention"&&(f.targets||[]).some(t=>t.status==="failed");
+        if(f.status==="attention")actCell=`<td class="r"><button type="button" class="btn sm res-btn" data-login="${esc(f.login)}" data-file="${esc(f.file)}">Resolve…</button></td>`;
+        else if(hasFail)actCell=`<td class="r"><button type="button" class="btn ghost sm retry-btn" data-login="${esc(f.login)}" data-file="${esc(f.file)}">Retry now</button></td>`;
+        else actCell=`<td></td>`;
+      }
+      return`<tr class="${isSel?"sel":""}">${ckCell}<td class="num">${esc(f.date)}</td><td class="ell" title="${esc(f.file)}">${esc(f.file)}</td><td class="r num">${B(f.size)}</td><td><span class="chips"><span class="tag ${c}">${esc(f.status)}</span>${TGS(f.targets)}</span>${f.error?`<div class="mut ell err-line" title="${esc(f.error)}">${esc(f.error)}</div>`:""}${TERR(f.targets)}</td><td class="${ctl?"hide-m nowrap":""}">${item}</td>${actCell}</tr>`;
     }).join("")).join("")}</tbody></table></div>`
     :`<div class="empty">${files.length?"No recordings match the filter":"No recordings on disk"}</div>`;
+  updateSelectionBar();
 }
+
 async function tickFiles(){
+  clearTimeout(filesTimer);
+  if(sess.control&&!sess.public_view&&!sess.logged_in){
+    filesTimer=setTimeout(tickFiles,10000);
+    return;
+  }
   try{
-    const r=await fetch("api/files",{cache:"no-store"});
+    const r=await fetch("api/files",{cache:"no-store",credentials:"same-origin"});
+    if(r.status===401)return;
     if(!r.ok)throw new Error("HTTP "+r.status);
     files=(await r.json()).files;
     drawFiles();
   }catch(e){
     $("f-sum").textContent="Could not load files, retrying…";
   }finally{
-    setTimeout(tickFiles,10000);
+    filesTimer=setTimeout(tickFiles,10000);
   }
 }
+
+async function tickActivity(){
+  clearTimeout(actTimer);
+  if(!isCtl())return;
+  try{
+    const r=await fetch("api/activity",{cache:"no-store",credentials:"same-origin"});
+    if(r.ok){
+      const acts=(await r.json()).actions||[];
+      $("activity").innerHTML=acts.length?`<div class="table-wrap"><table><thead><tr><th>Time</th><th class="hide-m">From</th><th>Action</th><th>Result</th></tr></thead><tbody>${acts.map(a=>
+        `<tr><td class="num mut">${D(a.time)}</td><td class="num hide-m mut">${esc(a.ip)}</td><td>${esc(a.action)}</td><td><span class="tag ${a.ok?"ok":"bad"}">${esc(a.result)}</span></td></tr>`
+      ).join("")}</tbody></table></div>`:`<div class="empty">No changes made from this page yet</div>`;
+    }
+  }catch(e){}
+  finally{
+    if(isCtl())actTimer=setTimeout(tickActivity,5000);
+  }
+}
+
+function refreshNow(){
+  tick();
+  tickFiles();
+  if(isCtl())tickActivity();
+}
+
+// ── Control event handlers ──
+
+// Add channel
+$("add-form").addEventListener("submit",async e=>{
+  e.preventDefault();
+  const raw=$("add-input").value.trim();
+  if(!raw)return;
+  const off=[];
+  if($("add-no-upload").checked)off.push("upload");
+  if($("add-no-ia").checked)off.push("ia");
+  if($("add-no-youtube").checked)off.push("youtube");
+  const btn=$("add-btn");
+  btn.disabled=true;
+  try{
+    const{data}=await apiPost("api/channels/add",{channels:raw.split(/[\s,]+/).filter(Boolean),off});
+    showToast(data.message||(data.ok?"Added":"Failed"),data.ok);
+    if(data.ok){
+      $("add-input").value="";
+      $("add-no-upload").checked=false;
+      $("add-no-ia").checked=false;
+      $("add-no-youtube").checked=false;
+      refreshNow();
+    }
+  }finally{btn.disabled=false}
+});
+
+// Channel switches & remove button (event delegation)
+$("ch-body").addEventListener("click",async e=>{
+  const sw=e.target.closest(".sw");
+  if(sw&&!sw.disabled){
+    const ch=sw.dataset.ch,name=sw.dataset.sw;
+    const next=sw.getAttribute("aria-checked")!=="true";
+    sw.disabled=true;
+    try{
+      const{data}=await apiPost("api/channels/switch",{channel:ch,switch:name,on:next});
+      showToast(data.message||(data.ok?"Updated":"Failed"),data.ok);
+      refreshNow();
+    }finally{sw.disabled=false}
+    return;
+  }
+  const rm=e.target.closest(".rm-btn");
+  if(rm){
+    pendingRm=rm.dataset.ch;
+    $("t-rm").textContent=`Remove ${pendingRm}?`;
+    $("rm-desc").textContent=`Removes ${pendingRm} from channels.txt. Recordings already in progress are not interrupted, and no local files are deleted.`;
+    openDlg("d-rm");
+  }
+});
+
+$("rm-confirm").addEventListener("click",async()=>{
+  if(!pendingRm)return;
+  const btn=$("rm-confirm");
+  btn.disabled=true;
+  try{
+    const{data}=await apiPost("api/channels/remove",{channel:pendingRm});
+    closeDlg();
+    showToast(data.message||(data.ok?"Removed":"Failed"),data.ok);
+    refreshNow();
+  }finally{btn.disabled=false;pendingRm=null}
+});
+
+// Retry now & Resolve buttons (in Uploads and Files tables)
+async function handleActionClick(e){
+  const retryAll=e.target.closest("#retry-all-btn");
+  if(retryAll){
+    retryAll.disabled=true;
+    try{
+      const{data}=await apiPost("api/files/retry",{all_failed:true});
+      showToast(data.message||(data.ok?"Queued for retry":"Failed"),data.ok);
+      refreshNow();
+    }finally{retryAll.disabled=false}
+    return;
+  }
+  const retryBtn=e.target.closest(".retry-btn");
+  if(retryBtn){
+    retryBtn.disabled=true;
+    try{
+      const{data}=await apiPost("api/files/retry",{login:retryBtn.dataset.login,file:retryBtn.dataset.file});
+      showToast(data.message||(data.ok?"Queued for retry":"Failed"),data.ok);
+      refreshNow();
+    }finally{retryBtn.disabled=false}
+    return;
+  }
+  const resBtn=e.target.closest(".res-btn");
+  if(resBtn){
+    openResolveDlg(resBtn.dataset.login,resBtn.dataset.file);
+  }
+}
+$("upload").addEventListener("click",handleActionClick);
+$("files").addEventListener("click",handleActionClick);
+
+// File selection checkboxes
+$("files").addEventListener("change",e=>{
+  if(e.target.id==="sel-all"){
+    const checked=e.target.checked;
+    filteredFiles().filter(f=>!f.busy).forEach(f=>{
+      const k=fileKey(f.login,f.file);
+      if(checked)selected.add(k);else selected.delete(k);
+    });
+    drawFiles();
+    return;
+  }
+  const ck=e.target.closest(".f-ck");
+  if(ck){
+    const k=fileKey(ck.dataset.login,ck.dataset.file);
+    if(ck.checked)selected.add(k);else selected.delete(k);
+    ck.closest("tr").classList.toggle("sel",ck.checked);
+    updateSelectionBar();
+  }
+});
+$("clear-sel").addEventListener("click",()=>{selected.clear();drawFiles()});
+
+// Delete dialog
+$("del-btn").addEventListener("click",()=>{
+  if(!files)return;
+  const byKey=new Map(files.map(f=>[fileKey(f.login,f.file),f]));
+  const picked=[...selected].map(k=>byKey.get(k)).filter(f=>f&&!f.busy);
+  if(!picked.length)return;
+  $("t-del").textContent=`Delete ${picked.length} file${picked.length===1?"":"s"}?`;
+  $("del-list").innerHTML=picked.map(f=>{
+    const up=String(f.status||"").startsWith("uploaded"),c=safeCls(FC[f.status]||(up?"ok":""));
+    return`<tr><td class="ell" title="${esc(f.file)}">${esc(f.file)}</td><td class="r num">${B(f.size)}</td><td><span class="tag ${c}">${esc(f.status)}</span></td></tr>`;
+  }).join("");
+  const unup=picked.filter(f=>f.unuploaded);
+  $("del-warn").hidden=!unup.length;
+  $("del-ack-wrap").hidden=!unup.length;
+  $("del-ack").checked=false;
+  if(unup.length){
+    const names=unup.slice(0,5).map(f=>`<b>${esc(f.file)}</b>`).join(", ")+(unup.length>5?` and ${unup.length-5} more`:"");
+    $("del-warn-text").innerHTML=`${unup.length} of them ${unup.length===1?"is":"are"} not uploaded everywhere yet and will be lost: ${names}`;
+    $("del-ack-label").textContent=unup.length===1?"I understand that this file will never be uploaded":"I understand that these files will never be uploaded";
+    $("del-confirm").disabled=true;
+  }else{
+    $("del-confirm").disabled=false;
+  }
+  $("del-confirm").textContent=`Delete ${picked.length} file${picked.length===1?"":"s"}`;
+  openDlg("d-delete");
+});
+
+$("del-ack").addEventListener("change",()=>{$("del-confirm").disabled=!$("del-ack").checked});
+
+$("del-confirm").addEventListener("click",async()=>{
+  if(!files)return;
+  const byKey=new Map(files.map(f=>[fileKey(f.login,f.file),f]));
+  const picked=[...selected].map(k=>byKey.get(k)).filter(f=>f&&!f.busy);
+  if(!picked.length)return;
+  const btn=$("del-confirm");
+  btn.disabled=true;
+  try{
+    const{data}=await apiPost("api/files/delete",{
+      files:picked.map(f=>({login:f.login,file:f.file})),
+      confirm_unuploaded:$("del-ack").checked,
+    });
+    closeDlg();
+    if(data.ok)selected.clear();
+    showToast(data.message||(data.ok?"Deleted":"Delete failed"),data.ok);
+    refreshNow();
+  }finally{btn.disabled=false}
+});
+
+// Resolve dialog
+function populateResolveMp4s(login){
+  const cands=(files||[]).filter(f=>f.login===login&&f.status==="local only"&&f.file.toLowerCase().endsWith(".mp4"));
+  const sel=$("res-mp4");
+  if(cands.length){
+    sel.innerHTML=cands.map(c=>`<option value="${esc(c.file)}">${esc(c.file)} (${B(c.size)})</option>`).join("");
+  }else{
+    sel.innerHTML=`<option value="">(No local .mp4 files in recordings/${esc(login)}/)</option>`;
+  }
+  syncResolveChoice();
+}
+
+function syncResolveChoice(){
+  const checked=document.querySelector('#d-resolve input[name="res-how"]:checked');
+  const how=checked?checked.value:"upload_ts";
+  document.querySelectorAll("#d-resolve .opt").forEach(o=>{
+    o.classList.toggle("on",o.dataset.how===how);
+  });
+  const sel=$("res-mp4");
+  const hasCands=Boolean(sel.options.length&&sel.options[0].value);
+  sel.disabled=how!=="use"||!hasCands;
+  const sub=$("res-submit");
+  sub.textContent=checked?checked.closest(".opt").dataset.label:"Resolve";
+  sub.disabled=how==="use"&&!hasCands;
+}
+
+function openResolveDlg(login,file){
+  const f=(files||[]).find(x=>x.login===login&&x.file===file)
+    ||(lastState&&lastState.queue.find(x=>x.login===login&&x.file===file));
+  pendingRes={login,file};
+  $("t-res").textContent=`Resolve ${file}`;
+  $("res-err").textContent=(f&&f.error)||"mp4 remux failed";
+  $("res-dir").textContent=`recordings/${login}/`;
+  const canRetry=!lastState||lastState.remux_mp4!==false;
+  const retryRadio=$("opt-retry").querySelector("input");
+  retryRadio.disabled=!canRetry;
+  $("opt-retry").classList.toggle("dis",!canRetry);
+  $("res-retry-hint").textContent=canRetry?"e.g. after installing or updating ffmpeg. Runs in the background; the result shows up under Activity.":"remux_mp4 is off in config.toml.";
+  $("opt-ts").querySelector("input").checked=true;
+  populateResolveMp4s(login);
+  openDlg("d-resolve");
+  tickFiles().then(()=>{if(pendingRes&&pendingRes.login===login)populateResolveMp4s(login)});
+}
+
+$("res-refresh").addEventListener("click",async e=>{
+  e.preventDefault();e.stopPropagation();
+  await tickFiles();
+  if(pendingRes)populateResolveMp4s(pendingRes.login);
+});
+document.querySelectorAll('#d-resolve input[name="res-how"]').forEach(r=>r.addEventListener("change",syncResolveChoice));
+$("res-mp4").addEventListener("click",e=>e.stopPropagation());
+
+$("res-submit").addEventListener("click",async()=>{
+  if(!pendingRes)return;
+  const checked=document.querySelector('#d-resolve input[name="res-how"]:checked');
+  if(!checked)return;
+  const how=checked.value;
+  const payload={login:pendingRes.login,file:pendingRes.file,how};
+  if(how==="use")payload.mp4=$("res-mp4").value;
+  const btn=$("res-submit");
+  btn.disabled=true;
+  try{
+    const{data}=await apiPost("api/files/resolve",payload);
+    if(data.ok){
+      closeDlg();
+      showToast(data.message||"Resolved");
+      refreshNow();
+    }else{
+      showToast(data.message||"Resolve failed",false);
+    }
+  }finally{btn.disabled=false;syncResolveChoice()}
+});
+
+// YouTube OAuth dialog
+function stopYtPoll(){
+  clearTimeout(ytPollTimer);
+  ytPollTimer=null;
+}
+function cancelYtAuth(){
+  stopYtPoll();
+  if(ytFlowId){
+    const fid=ytFlowId;
+    ytFlowId=null;
+    apiPost("api/auth/youtube/cancel",{flow_id:fid}).catch(()=>{});
+  }
+}
+
+async function pollYtAuth(){
+  if(!ytFlowId)return;
+  const fid=ytFlowId;
+  try{
+    const r=await fetch(`api/auth/youtube/status?flow_id=${encodeURIComponent(fid)}`,{cache:"no-store",credentials:"same-origin"});
+    if(!r.ok)return;
+    const d=await r.json();
+    if(fid!==ytFlowId)return;
+    if(d.status==="done"){
+      stopYtPoll();ytFlowId=null;
+      document.querySelectorAll(".ov").forEach(o=>o.classList.remove("open"));
+      showToast(d.message||"YouTube authorized");
+      refreshNow();
+      return;
+    }
+    if(d.status==="error"){
+      stopYtPoll();ytFlowId=null;
+      $("auth-err").textContent=d.message||"Authorization failed";
+      $("auth-err").hidden=false;
+      $("auth-status").textContent="Failed";
+      return;
+    }
+    if(d.status==="none"||d.status==="cancelled"){
+      stopYtPoll();ytFlowId=null;
+      return;
+    }
+  }catch(e){}
+  ytPollTimer=setTimeout(pollYtAuth,1500);
+}
+
+$("targets-cards").addEventListener("click",async e=>{
+  if(!e.target.closest(".yt-auth-btn"))return;
+  cancelYtAuth();
+  $("auth-err").hidden=true;
+  $("auth-url-in").value="";
+  $("auth-finish").disabled=true;
+  $("auth-open-link").href="#";
+  $("auth-open-link").style.pointerEvents="none";
+  $("auth-open-link").style.opacity=".5";
+  $("auth-status").innerHTML=`Starting…<span class="spin"></span>`;
+  openDlg("d-auth");
+  const{data}=await apiPost("api/auth/youtube/start",{});
+  if(!data.ok){
+    $("auth-err").textContent=data.message||"Could not start authorization";
+    $("auth-err").hidden=false;
+    $("auth-status").textContent="";
+    return;
+  }
+  const url=safeUrl(data.auth_url);
+  if(!url||!url.startsWith("https://accounts.google.com/")){
+    $("auth-err").textContent="Unexpected OAuth URL";
+    $("auth-err").hidden=false;
+    return;
+  }
+  ytFlowId=data.flow_id;
+  $("auth-open-link").href=url;
+  $("auth-open-link").style.pointerEvents="";
+  $("auth-open-link").style.opacity="";
+  $("auth-redir").textContent=data.redirect_uri||"http://127.0.0.1:…";
+  $("auth-status").innerHTML=`Waiting for Google…<span class="spin"></span>`;
+  pollYtAuth();
+});
+
+$("auth-url-in").addEventListener("input",()=>{
+  $("auth-finish").disabled=!$("auth-url-in").value.trim()||!ytFlowId;
+});
+
+$("auth-finish").addEventListener("click",async()=>{
+  if(!ytFlowId)return;
+  const url=$("auth-url-in").value.trim();
+  if(!url)return;
+  const btn=$("auth-finish");
+  btn.disabled=true;
+  $("auth-err").hidden=true;
+  try{
+    const{data}=await apiPost("api/auth/youtube/finish",{flow_id:ytFlowId,url});
+    if(data.ok){
+      stopYtPoll();ytFlowId=null;
+      document.querySelectorAll(".ov").forEach(o=>o.classList.remove("open"));
+      showToast(data.message||"YouTube authorized");
+      refreshNow();
+    }else{
+      $("auth-err").textContent=data.message||"Authorization failed";
+      $("auth-err").hidden=false;
+      btn.disabled=false;
+    }
+  }catch(e){
+    $("auth-err").textContent="Connection failed";
+    $("auth-err").hidden=false;
+    btn.disabled=false;
+  }
+});
+
 ["f-ch","f-from","f-to"].forEach(i=>$(i).addEventListener("change",drawFiles));
-tick();
-tickFiles();
+
+// Boot
+loadSession().then(()=>{tick();tickFiles()});
 </script></body></html>

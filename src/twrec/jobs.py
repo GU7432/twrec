@@ -745,3 +745,55 @@ def delete_entry(e: dict) -> str | None:
         return None
     finally:
         unlock(lock)
+
+
+def delete_entries(cfg: Config, entries: list[dict]) -> tuple[list[dict], list[tuple[dict, str]]]:
+    """Delete local recordings and clean up their verify.json entries.
+    Returns (deleted, [(entry, reason), ...])."""
+    deleted, skipped = [], []
+    for e in entries:
+        err = delete_entry(e)
+        if err:
+            skipped.append((e, err))
+        else:
+            deleted.append(e)
+    gone = {str(e["path"]) for e in entries if not e["path"].exists()}
+    if gone and cfg.base.exists():  # drop verify entries of deleted uploaded files
+        _verify_queue(cfg, lambda q: [q.pop(k) for k in list(q) if str(Path(k).resolve()) in gone])
+    return deleted, skipped
+
+
+def retry_job(cfg: Config, path: Path) -> list[str]:
+    """Schedule all failed targets of a job for immediate retry by setting next_try to 0.
+    Returns the target names that were updated. Raises ValueError if the job is busy, missing or needs attention."""
+    lock = try_lock(lock_path(path))
+    if lock is None:
+        raise ValueError("busy: another process is handling it right now")
+    try:
+        if not path.exists():
+            raise ValueError("job is no longer in the queue")
+        job = json.loads(path.read_text("utf-8"))
+        if job.get("status") == "attention":
+            raise ValueError("file needs attention; resolve it first")
+        targets = job_targets(job)
+        retried = []
+        for t, state in targets.items():
+            if state.get("status") == "failed":
+                state["next_try"] = 0
+                retried.append(t)
+        if retried:
+            write_json(path, job)
+        return retried
+    finally:
+        unlock(lock)
+
+
+def candidate_mp4s(cfg: Config, entry: dict) -> list[dict]:
+    """Existing local-only .mp4 files in the same channel folder that can be picked for `resolve --use`."""
+    skip = remux_tmp(entry["path"]).resolve()
+    out = []
+    for e in local_files(cfg):
+        if (e["login"] == entry["login"] and e["status"] == "local only"
+                and e["path"].suffix.lower() == ".mp4" and e["path"].resolve() != skip):
+            out.append({"file": e["path"].name, "size": e["size"], "path": e["path"]})
+    return out
