@@ -21,7 +21,7 @@ from .config import TARGET_LABELS, Config, read_channel_opts
 from .jobs import finalize_job, job_identifier, list_jobs, lock_path, remux_only, reset_interrupted
 from .stopping import Keys, describe_leftover, leftover_processes
 from .upload import housekeeping, process_job, ready_targets
-from .util import STOP, Stopped, check_stop, hms, human, parse_time, running_children, stop_children, try_lock, unlock, write_json
+from .util import STOP, RateTracker, Stopped, check_stop, hms, human, parse_time, running_children, stop_children, try_lock, unlock, write_json
 from .web import announce_web_server, make_web_server, parse_listen
 
 log = logging.getLogger("twrec")
@@ -491,13 +491,24 @@ class Watcher:
             self.upload_state = None
 
     def _work(self) -> None:
+        tracker = RateTracker()
+
+        def _start_state(job, size, phase, target=None):
+            tracker.reset()
+            self.upload_state = {
+                "phase": phase, "file": job["file"], "sent": 0, "total": size,
+                "target": target, "identifier": job["identifier"], "rate": None,
+            }
+
+        def on_hash(job, size):
+            _start_state(job, size, "hashing", "ia")
+
         def on_start(job, size, target):  # not any earlier: finalizing and remuxing change the file name
-            self.upload_state = {"file": job["file"], "sent": 0, "total": size, "target": target,
-                                 "identifier": job["identifier"]}
+            _start_state(job, size, "uploading", target)
 
         def progress(sent, total):
             if self.upload_state is not None:
-                self.upload_state.update(sent=sent, total=total)
+                self.upload_state = {**self.upload_state, "sent": sent, "total": total, "rate": tracker.update(sent)}
 
         while not self.stop_ev.is_set():
             did = False
@@ -519,7 +530,7 @@ class Watcher:
                     # uploads off (for this channel or this run): only remux and keep the file locally;
                     # it uploads once uploads are re-enabled
                     try:
-                        if job.get("status") in ("remuxing", "uploading"):
+                        if job.get("status") in ("remuxing", "hashing", "uploading"):
                             reset_interrupted(path)
                         if self.cfg.remux_mp4:
                             did |= remux_only(self.cfg, path)
@@ -529,8 +540,8 @@ class Watcher:
                         log.exception("Error while processing job %s", path.name)
                     continue
                 try:
-                    did |= process_job(self.cfg, path, progress, on_start=on_start, opts=upload_opts,
-                                       only=self.run_targets)
+                    did |= process_job(self.cfg, path, progress, on_start=on_start, on_hash=on_hash,
+                                       opts=upload_opts, only=self.run_targets)
                 except Stopped:
                     raise
                 except Exception:
@@ -661,7 +672,8 @@ class Watcher:
         out = [f"recording {r.login}" for r in recs if r.is_alive()]
         if self.worker_thread and self.worker_thread.is_alive():
             if self.upload_state:
-                out.append(f"upload of {self.upload_state['file']}")
+                what = "hashing" if self.upload_state.get("phase") == "hashing" else "upload"
+                out.append(f"{what} of {self.upload_state['file']}")
             elif self.activity:
                 out.append(f"processing {self.activity}")
             else:

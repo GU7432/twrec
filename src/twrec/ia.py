@@ -68,15 +68,27 @@ def ia_headers(cfg: Config, meta: dict, size: int) -> dict:
     return h
 
 
-def file_md5(path: Path) -> str:
+HASH_CHUNK = 8 << 20
+
+
+def file_md5(path: Path, progress=None) -> str:
+    check_stop()
+    size = path.stat().st_size
+    log.info("Hashing %s (%s)...", path.name, human(size))
     h = hashlib.md5()
+    done = 0
+    if progress:
+        progress(0, size)
     with open(path, "rb") as f:
         while True:
             check_stop()
-            chunk = f.read(8 << 20)
+            chunk = f.read(HASH_CHUNK)
             if not chunk:
                 break
             h.update(chunk)
+            done += len(chunk)
+            if progress:
+                progress(done, size)
     return h.hexdigest()
 
 

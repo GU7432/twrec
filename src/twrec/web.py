@@ -171,6 +171,7 @@ def web_snapshot(cfg: Config) -> dict:
         up = None
     if up:
         up = dict(up)
+        up.setdefault("phase", "uploading")
         up.setdefault("target", "ia")
         up["label"] = TARGET_LABELS.get(up["target"], up["target"])
     try:
@@ -211,7 +212,7 @@ def web_files(cfg: Config) -> dict:
         f = {"login": e["login"], "date": e["date"], "file": e["path"].name, "size": e["size"],
              "status": e["status"], "identifier": e["identifier"], "targets": target_views(e["targets"], now),
              "unuploaded": bool(e["job"] and e["status"] != "missing"),
-             "busy": e["status"] in ("recording", "remuxing", "uploading")}
+             "busy": e["status"] in ("recording", "remuxing", "hashing", "uploading")}
         if e["status"] == "attention":
             f["error"] = str(e["job"].get("error", ""))[:400]
         files.append(f)

@@ -176,9 +176,9 @@ def pending_targets(job: dict, active) -> list[str]:
 
 
 def reset_uploading(job: dict) -> bool:
-    """After the process uploading a job died: mark it, and the target it was uploading to, as not
+    """After the process hashing or uploading a job died: mark it, and the target it was uploading to, as not
     uploading any more (the target keeps what it needs to resume). Returns whether anything changed."""
-    if job.get("status") != "uploading":
+    if job.get("status") not in ("uploading", "hashing"):
         return False
     job["status"] = "ready"
     for state in job_targets(job).values():
@@ -190,7 +190,7 @@ def reset_uploading(job: dict) -> bool:
 def job_view(job: dict, active) -> tuple[str, list[dict]]:
     """How a job looks to the user: its overall status, and the state of each upload target that
     is active for its channel or that it was already uploaded to. Overall status is one of recording,
-    remuxing, uploading, attention, held (uploads off), failed (every pending target failed), queued."""
+    remuxing, hashing, uploading, attention, held (uploads off), failed (every pending target failed), queued."""
     job = json.loads(json.dumps(job))  # job_targets changes it
     status = job.get("status", "?")
     targets = job_targets(job)
@@ -736,7 +736,7 @@ def delete_entry(e: dict) -> str | None:
     if e["job_path"]:
         lock = try_lock(lock_path(e["job_path"]))
         if lock is None:
-            return "busy (recording, remuxing or uploading right now)"
+            return "busy (recording, remuxing, hashing or uploading right now)"
     try:
         e["path"].unlink(missing_ok=True)
         if e["job_path"]:

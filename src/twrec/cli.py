@@ -47,7 +47,7 @@ from .stopping import (
     stop_watcher,
 )
 from .upload import housekeeping, process_job, ready_targets, target_problem
-from .util import Stopped, check_stop, hms, human
+from .util import RateTracker, Stopped, check_stop, hms, human
 from .web import parse_listen, serve_web
 from .web_control import ensure_web_token, rotate_web_token
 
@@ -319,12 +319,19 @@ def cmd_status(args) -> None:
     print()
     if up and up.get("total"):
         pct = 100 * up["sent"] / up["total"]
-        target = up.get("target", "ia")
-        where = f"archive.org/details/{up['identifier']}" if target == "ia" else TARGET_LABELS.get(target, target)
-        print(f"Uploading: {up['file']}  {pct:.1f}%  ({human(up['sent'])} / {human(up['total'])})  → {where}")
+        if up.get("phase") == "hashing":
+            filled = max(0, min(20, int(round(pct / 5))))
+            bar = "█" * filled + "░" * (20 - filled)
+            rate = up.get("rate")
+            speed = f"  {human(rate)}/s" if rate and rate > 0 else ""
+            print(f"Preparing (MD5): {up['file']}  [{bar}]  {pct:.1f}%  ({human(up['sent'])} / {human(up['total'])}){speed}")
+        else:
+            target = up.get("target", "ia")
+            where = f"archive.org/details/{up['identifier']}" if target == "ia" else TARGET_LABELS.get(target, target)
+            print(f"Uploading: {up['file']}  {pct:.1f}%  ({human(up['sent'])} / {human(up['total'])})  → {where}")
     current = [x for x in jobs if up and x[0].get("file") == up.get("file")]
     held = [x for x in jobs if x[2] == "held"]
-    active = [x for x in jobs if x[2] in ("queued", "remuxing", "uploading") and x not in current]
+    active = [x for x in jobs if x[2] in ("queued", "remuxing", "hashing", "uploading") and x not in current]
     waiting = [x for x in active if x[1]]
     finishing = [x for x in active if not x[1]]  # uploads were turned off, but this step still finishes
     failed = [x for x in jobs if x[2] == "failed"]
@@ -334,8 +341,9 @@ def cmd_status(args) -> None:
     for j in attention:
         print(f"  ! {j['file']}  {j.get('error', '')}")
     print(f"Queued: {len(waiting)}, failed (will retry): {len(failed)}, held locally (upload off): {len(held)}")
-    for j, _, _, per in waiting:
-        print(f"  · {j['file']}  → {j.get('identifier', '?')}" + (f"  [{describe_targets(per)}]" if per else ""))
+    for j, _, st, per in waiting:
+        st_note = f"  ({st})" if st in ("remuxing", "hashing", "uploading") else ""
+        print(f"  · {j['file']}  → {j.get('identifier', '?')}{st_note}" + (f"  [{describe_targets(per)}]" if per else ""))
     pending = _derive_queue(cfg) if cfg.base.exists() else {}
     for ident, last in pending.items():
         wait = max(0, int(cfg.ia_derive_delay - (time.time() - last)))
@@ -379,10 +387,31 @@ def cmd_upload(args) -> None:
             f"{TARGET_LABELS[t]}: {target_problem(cfg, t) or 'ready'}" for t in only)
             or "every upload target is off"))
 
+    tracker = RateTracker()
+    printed_progress = False
+
     def progress(sent, total):
-        print(f"\r  {100 * sent / total:5.1f}%  {human(sent)} / {human(total)}", end="", flush=True)
+        nonlocal printed_progress
+        pct = 100 * sent / total if total else 100.0
+        rate = tracker.update(sent)
+        speed = f"  {human(rate)}/s" if rate and rate > 0 else ""
+        print(f"\r  {pct:5.1f}%  {human(sent)} / {human(total)}{speed}", end="", flush=True)
+        printed_progress = True
+
+    def on_hash(job, size):
+        nonlocal printed_progress
+        if printed_progress:
+            print()
+            printed_progress = False
+        tracker.reset()
+        print(f"Preparing (MD5): {job['file']} ({human(size)})")
 
     def on_start(job, size, target):
+        nonlocal printed_progress
+        if printed_progress:
+            print()
+            printed_progress = False
+        tracker.reset()
         print(f"{job['file']} → {TARGET_LABELS[target]}")
 
     opts = read_channel_opts(cfg.channels_file)
@@ -391,8 +420,11 @@ def cmd_upload(args) -> None:
             for path, job in list_jobs(cfg):
                 check_stop()
                 # Never write `job` back here: it was read without the lock, and the watcher may have finished it since
-                if process_job(cfg, path, progress, retry=args.retry, on_start=on_start, only=only, opts=opts):
-                    print()
+                if process_job(cfg, path, progress, retry=args.retry, on_start=on_start,
+                               on_hash=on_hash, only=only, opts=opts):
+                    if printed_progress:
+                        print()
+                        printed_progress = False
             check_stop()
             housekeeping(cfg, force=True)  # derive now for items with nothing left to upload, and verify
         except Stopped:

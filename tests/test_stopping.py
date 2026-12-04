@@ -487,6 +487,41 @@ def test_ia_upload_error_during_stop_raises_stopped(make_cfg, make_job, monkeypa
     assert job["status"] == "ready" and job.get("targets", {}).get("ia", {}).get("attempts", 0) == 0
 
 
+def test_hashing_given_up_on_stop_resets_job_and_is_not_a_failure(make_cfg, make_job, monkeypatch):
+    cfg = make_cfg()
+    path = make_job(cfg)
+    monkeypatch.setattr(twrec.ia, "HASH_CHUNK", 30_000)
+    seen = []
+
+    def progress(done, total):
+        seen.append(done)
+        if done > 0:
+            twrec.util.STOP.set()
+
+    with pytest.raises(twrec.util.Stopped):
+        twrec.upload.process_job(cfg, path, progress)
+    assert seen == [0, 30_000]
+    job = load(path)
+    ia = job.get("targets", {}).get("ia", {})
+    assert job["status"] == "ready" and "md5" not in job and "md5_of" not in job
+    assert ia.get("attempts", 0) == 0 and "error" not in ia and "error" not in job
+
+
+def test_watcher_waiting_reports_hashing(make_cfg):
+    import threading
+    import twrec.recorder
+    w = twrec.recorder.Watcher(make_cfg(), upload=True)
+    ev = threading.Event()
+    w.worker_thread = threading.Thread(target=ev.wait, daemon=True)
+    w.worker_thread.start()
+    try:
+        w.upload_state = {"phase": "hashing", "file": "big.mp4", "sent": 10, "total": 100}
+        assert w._waiting([]) == ["hashing of big.mp4"]
+    finally:
+        ev.set()
+        w.worker_thread.join(timeout=2)
+
+
 def test_remux_keyboard_interrupt_cleans_up_tmp(make_cfg, make_job, monkeypatch):
     import shutil
     cfg = make_cfg("remux_mp4 = true")

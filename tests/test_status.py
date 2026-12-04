@@ -35,9 +35,9 @@ def status_output(cfg, capsys) -> str:
 
 @pytest.mark.parametrize("status, upload_on, shown", [
     ("ready", False, "held"), ("failed", False, "held"),
-    ("remuxing", False, "remuxing"), ("uploading", False, "uploading"),
+    ("remuxing", False, "remuxing"), ("hashing", False, "hashing"), ("uploading", False, "uploading"),
     ("ready", True, "ready"), ("failed", True, "failed"),
-    ("remuxing", True, "remuxing"), ("uploading", True, "uploading"),
+    ("remuxing", True, "remuxing"), ("hashing", True, "hashing"), ("uploading", True, "uploading"),
     ("attention", True, "attention"), ("attention", False, "attention"),  # not hidden by uploads being off
 ])
 def test_every_view_agrees(make_state, capsys, status, upload_on, shown):
@@ -48,6 +48,7 @@ def test_every_view_agrees(make_state, capsys, status, upload_on, shown):
     assert entry["status"] == ("queued" if shown == "ready" else shown)
     (file,) = twrec.web.web_files(cfg)["files"]
     assert file["status"] == entry["status"]
+    assert file["busy"] == (status in ("remuxing", "hashing", "uploading"))
 
     page = twrec.web.web_snapshot(cfg)
     (queued,) = page["queue"]
@@ -61,7 +62,7 @@ def test_every_view_agrees(make_state, capsys, status, upload_on, shown):
     assert f"Queued: {queued:d}, failed (will retry): {failed:d}, held locally (upload off): {held:d}\n" in out
     assert ("‖ rec_1.ts" in out) == held
     assert (f"… rec_1.ts  ({status}; uploads off for foo)" in out) == (
-        not upload_on and status in ("remuxing", "uploading"))
+        not upload_on and status in ("remuxing", "hashing", "uploading"))
     assert ("Needs attention" in out) == ("! rec_1.ts" in out) == (status == "attention")
 
 
@@ -138,6 +139,55 @@ def test_job_is_listed_exactly_once_while_remuxing_and_uploading(
     assert watcher.upload_state is None and not path.exists()
 
 
+def test_job_shows_hashing_progress_in_status_and_web(make_cfg, make_job, capsys, monkeypatch):
+    cfg = make_cfg()
+    cfg.channels_file.write_text("foo\n")
+    path = make_job(cfg)
+    for module in (twrec.cli, twrec.web):
+        monkeypatch.setattr(module, "watcher_pid", lambda cfg: 123)
+    watcher = twrec.recorder.Watcher(cfg, upload=True)
+    monkeypatch.setattr(watcher.stop_ev, "wait", lambda timeout: watcher.stop_ev.set())
+    seen = {}
+
+    def look(step):
+        watcher.write_state()
+        seen[step] = (status_output(cfg, capsys), twrec.web.web_snapshot(cfg), twrec.web.web_files(cfg)["files"])
+
+    def fake_md5(media, progress=None):
+        size = media.stat().st_size
+        if progress:
+            progress(0, size)
+            progress(size // 2, size)
+        look("hashing")
+        if progress:
+            progress(size, size)
+        return "0" * 32
+
+    def ia_upload(cfg, identifier, media, meta, progress, md5, name):
+        size = media.stat().st_size
+        progress(size // 2, size)
+        look("uploading")
+
+    monkeypatch.setattr(twrec.upload, "file_md5", fake_md5)
+    monkeypatch.setattr(twrec.ia, "ia_upload", ia_upload)
+    monkeypatch.setattr(twrec.ia, "ia_remote_files", lambda identifier: {})
+    watcher.worker()
+
+    out, page, files = seen["hashing"]
+    assert "Preparing (MD5): foo-2026-01-02.ts" in out
+    assert "50.0%" in out and "[██████████░░░░░░░░░░]" in out and "/s" in out
+    assert "Uploading:" not in out and out.count("foo-2026-01-02.ts") == 1 and "Queued: 0," in out
+    assert page["upload"]["phase"] == "hashing" and page["upload"]["sent"] == page["upload"]["total"] // 2
+    assert page["upload"]["rate"] and page["upload"]["rate"] > 0
+    assert [j["status"] for j in page["queue"]] == ["hashing"]
+    assert files[0]["status"] == "hashing" and files[0]["busy"] is True
+
+    out, page, _ = seen["uploading"]
+    assert "Uploading: foo-2026-01-02.ts  50.0%" in out
+    assert page["upload"]["phase"] == "uploading"
+    assert watcher.upload_state is None and not path.exists()
+
+
 # ───────────── interrupted jobs ─────────────
 
 
@@ -147,7 +197,7 @@ def run_worker_once(cfg, monkeypatch):
     watcher.worker()
 
 
-@pytest.mark.parametrize("status", ["remuxing", "uploading"])
+@pytest.mark.parametrize("status", ["remuxing", "hashing", "uploading"])
 def test_worker_resets_an_interrupted_job_when_uploads_are_off(make_state, monkeypatch, status):
     cfg, path = make_state(status, False)
     run_worker_once(cfg, monkeypatch)
@@ -155,7 +205,7 @@ def test_worker_resets_an_interrupted_job_when_uploads_are_off(make_state, monke
     assert twrec.jobs.local_files(cfg)[0]["status"] == "held"
 
 
-@pytest.mark.parametrize("status", ["remuxing", "uploading"])
+@pytest.mark.parametrize("status", ["remuxing", "hashing", "uploading"])
 def test_worker_leaves_a_job_alone_that_is_still_being_processed(make_state, monkeypatch, status):
     cfg, path = make_state(status, False)
     before = path.read_bytes()

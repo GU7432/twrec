@@ -67,12 +67,13 @@ def snapshot(job: dict) -> dict:
 
 
 def process_job(cfg: Config, path: Path, progress, retry: bool = False, on_start=None,
-                only: list[str] | None = None, opts: dict | None = None) -> bool:
+                only: list[str] | None = None, opts: dict | None = None, on_hash=None) -> bool:
     """Process a single job: upload it to each target that is on for its channel, ready (see
     ready_targets) and in only (if given), and due; with retry, failed targets are retried even if
     their next try is not due yet. The job is done once it is uploaded to every target on for its
-    channel. on_start(job, size, target) is called right before each upload, when the job has its
-    final file name and item. Returns True if anything was attempted (success or failure)."""
+    channel. on_hash(job, size) is called right before computing MD5 (only when IA is due and the
+    MD5 is not cached yet); on_start(job, size, target) is called right before each upload, when
+    the job has its final file name and item. Returns True if anything was attempted (success or failure)."""
     lock = try_lock(lock_path(path))
     if lock is None:
         return False  # still recording, or another process is uploading it
@@ -104,13 +105,29 @@ def process_job(cfg: Config, path: Path, progress, retry: bool = False, on_start
         if media is None:
             return True
         st = media.stat()
+        file_of = [media.name, st.st_size, st.st_mtime_ns]
         check_stop()
-        if job.get("md5_of") != [media.name, st.st_size, st.st_mtime_ns]:
-            job["md5"] = file_md5(media)
-            job["md5_of"] = [media.name, st.st_size, st.st_mtime_ns]
+        if job.get("md5_of") != file_of:
+            job.pop("md5", None)
+            job.pop("md5_of", None)
+        if "ia" in due and "md5" not in job:
+            before_job = job["status"]
+            job["status"] = "hashing"
+            write_json(path, job)
+            if on_hash:
+                on_hash(job, st.st_size)
+            try:
+                job["md5"] = file_md5(media, progress=progress)
+                job["md5_of"] = file_of
+            except Stopped:
+                log.info("Hashing of %s stopped; it starts again on the next run", media.name)
+                raise
+            finally:
+                job["status"] = before_job
+                write_json(path, job)
         check_stop()
         for t in due:
-            upload_to(cfg, path, job, t, media, st.st_size, progress, on_start)
+            upload_to(cfg, path, job, t, media, st.st_size, progress, on_start, file_of=file_of)
         if active and not pending_targets(job, active):
             path.unlink()  # done: verify.json keeps track of it from now on
             lock_path(path).unlink(missing_ok=True)
@@ -119,7 +136,8 @@ def process_job(cfg: Config, path: Path, progress, retry: bool = False, on_start
         unlock(lock)
 
 
-def upload_to(cfg: Config, path: Path, job: dict, target: str, media: Path, size: int, progress, on_start) -> bool:
+def upload_to(cfg: Config, path: Path, job: dict, target: str, media: Path, size: int, progress, on_start,
+              file_of: list | None = None) -> bool:
     """Upload a prepared job to one target, with the job's lock held. Returns whether it worked."""
     check_stop()
     state = job["targets"].setdefault(target, {})
@@ -158,17 +176,24 @@ def upload_to(cfg: Config, path: Path, job: dict, target: str, media: Path, size
     job["status"] = "ready"
     write_json(path, job)
     record = {"time": datetime.now(timezone.utc).isoformat(), "target": target,
-              "identifier": job["identifier"], "file": media.name, "size": size, "md5": job["md5"]}
+              "identifier": job["identifier"], "file": media.name, "size": size}
+    if job.get("md5"):
+        record["md5"] = job["md5"]
     if target == "ia" and info["file"] != media.name:  # "file" stays the local name: the status page matches it
         record["uploaded_as"] = info["file"]
     record.update({k: v for k, v in info.items() if k not in ("identifier", "file", "md5")})
     with open(cfg.base / "uploaded.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
     first = IMPL[target].VERIFY_TIMES[0]
+    if file_of is None:
+        st = media.stat()
+        file_of = [media.name, st.st_size, st.st_mtime_ns]
 
     def add(q):
         e = q.get(str(media)) or {"targets": {}}
-        e.update(md5=job["md5"], job_path=str(path), job=snapshot(job))
+        e.update(file_of=file_of, job_path=str(path), job=snapshot(job))
+        if job.get("md5"):
+            e["md5"] = job["md5"]
         e["targets"][target] = {**info, "uploaded": uploaded, "next_check": uploaded + first}
         q[str(media)] = e
 
@@ -181,11 +206,14 @@ def upload_to(cfg: Config, path: Path, job: dict, target: str, media: Path, size
 
 def is_uploaded_copy(media: Path, e: dict) -> bool:
     """Whether media still is the file that verify entry e was made for. If that one was removed by
-    hand, another recording may be using its path now. The MD5 is only computed if size or mtime differ."""
+    hand, another recording may be using its path now. When an MD5 is kept, it is only computed if
+    size or mtime differ."""
     try:
         st = media.stat()
-        return (e["job"].get("md5_of") == [media.name, st.st_size, st.st_mtime_ns]
-                or file_md5(media) == e["md5"])
+        sig = [media.name, st.st_size, st.st_mtime_ns]
+        if sig in (e.get("file_of"), e.get("job", {}).get("md5_of")):
+            return True
+        return bool(e.get("md5")) and file_md5(media) == e["md5"]
     except FileNotFoundError:
         return False
 

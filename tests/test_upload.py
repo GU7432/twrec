@@ -451,3 +451,86 @@ def test_derive_waits_for_every_file_except_those_that_need_attention(
     twrec.ia.maybe_derive(cfg)
     assert posts == (["item"] if derived else [])
     assert ("item" in twrec.jobs._derive_queue(cfg)) == (not derived)
+
+
+# ───────────── MD5 progress, caching & rate tracker ─────────────
+
+
+def test_file_md5_reports_progress_and_logs(tmp_path, monkeypatch, caplog):
+    media = tmp_path / "big.mp4"
+    media.write_bytes(MEDIA)
+    monkeypatch.setattr(twrec.ia, "HASH_CHUNK", 30_000)
+    seen = []
+    with caplog.at_level("INFO", logger="twrec"):
+        digest = twrec.ia.file_md5(media, progress=lambda done, total: seen.append((done, total)))
+    assert digest == MD5
+    assert seen == [(0, 100_000), (30_000, 100_000), (60_000, 100_000), (90_000, 100_000), (100_000, 100_000)]
+    assert any("Hashing big.mp4" in rec.message for rec in caplog.records)
+
+
+def test_md5_is_persisted_before_upload_and_not_recomputed_on_retry(make_cfg, make_job, clock, uploads, monkeypatch):
+    cfg = make_cfg()
+    path = make_job(cfg)
+    real_md5 = twrec.ia.file_md5
+    calls = []
+    monkeypatch.setattr(twrec.upload, "file_md5", lambda p, progress=None: calls.append(p.name) or real_md5(p, progress))
+    uploads.error = "boom"
+    assert twrec.upload.process_job(cfg, path, no_progress)
+    assert len(calls) == 1
+    job = load(path)
+    assert job["md5"] == MD5 and job["status"] == "ready"
+    media = path.parent / job["file"]
+    st = media.stat()
+    assert job["md5_of"] == [media.name, st.st_size, st.st_mtime_ns]
+
+    uploads.error = None
+    assert twrec.upload.process_job(cfg, path, no_progress, retry=True)
+    assert len(calls) == 1 and not path.exists()
+
+
+def test_md5_is_persisted_when_stopped_between_hash_and_upload(make_cfg, make_job, uploads, monkeypatch):
+    cfg = make_cfg()
+    path = make_job(cfg)
+    real_md5 = twrec.ia.file_md5
+    calls = []
+
+    def hash_then_stop(p, progress=None):
+        calls.append(p.name)
+        digest = real_md5(p, progress)
+        twrec.util.STOP.set()
+        return digest
+
+    monkeypatch.setattr(twrec.upload, "file_md5", hash_then_stop)
+    with pytest.raises(twrec.util.Stopped):
+        twrec.upload.process_job(cfg, path, no_progress)
+    job = load(path)
+    assert job["status"] == "ready" and job["md5"] == MD5 and "md5_of" in job
+    assert uploads.names == []
+
+    twrec.util.STOP.clear()
+    assert twrec.upload.process_job(cfg, path, no_progress)
+    assert len(calls) == 1 and uploads.names == [NAME] and not path.exists()
+
+
+def test_cmd_upload_shows_hashing_progress(make_cfg, make_job, uploads, monkeypatch, capsys):
+    cfg = make_cfg()
+    make_job(cfg)
+    monkeypatch.setattr(twrec.ia, "HASH_CHUNK", 30_000)
+    monkeypatch.setattr(twrec.cli, "housekeeping", lambda *a, **k: None)
+    twrec.cli.cmd_upload(SimpleNamespace(config=str(cfg.path), retry=False, no_ia=False, no_youtube=False))
+    out = capsys.readouterr().out
+    assert "Preparing (MD5): foo-2026-01-02.ts" in out
+    assert "100.0%" in out
+    assert "foo-2026-01-02.ts → IA" in out
+
+
+def test_rate_tracker():
+    rt = twrec.util.RateTracker(window=10.0, step=0.5)
+    assert rt.update(0, now=100.0) is None
+    assert rt.update(1000, now=100.2) == pytest.approx(5000.0)
+    assert rt.update(3000, now=101.0) == pytest.approx(3000.0)
+    # Sliding window drops old samples beyond 10s
+    assert rt.update(13000, now=111.0) == pytest.approx(1000.0)
+    # Backward byte count resets the window
+    assert rt.update(0, now=112.0) is None
+    assert rt.update(2000, now=114.0) == pytest.approx(1000.0)

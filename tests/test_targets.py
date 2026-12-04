@@ -488,3 +488,70 @@ def test_a_run_without_one_target_keeps_files_for_it(both, make_job, clock, fake
     watcher.worker()
     assert fake.calls == ["ia"] and path.exists()  # kept for YouTube, which only this run skips
     assert load(path)["targets"]["ia"]["status"] == "done"
+
+
+# ───────────── skipping MD5 when IA is not due ─────────────
+
+
+def test_youtube_only_skips_md5_and_still_verifies_and_deletes(both, make_job, clock, fake, monkeypatch):
+    cfg = both()
+    cfg.channels_file.write_text("foo no-ia\n")
+    path = make_job(cfg)
+
+    def fail_md5(*a, **k):
+        raise AssertionError("file_md5 should not be called when IA is not due")
+
+    monkeypatch.setattr(twrec.upload, "file_md5", fail_md5)
+    monkeypatch.setattr(twrec.ia, "file_md5", fail_md5)
+    assert twrec.upload.process_job(cfg, path, no_progress)
+    assert fake.calls == ["youtube"] and not path.exists()
+
+    (record,) = twrec.util.read_jsonl(cfg.base / "uploaded.jsonl")
+    assert record["target"] == "youtube" and record["video_id"] == "vid1" and "md5" not in record
+
+    media = media_of(cfg)
+    st = media.stat()
+    ((key, entry),) = twrec.jobs._verify_queue(cfg).items()
+    assert key == str(media)
+    assert "md5" not in entry and entry["file_of"] == [media.name, st.st_size, st.st_mtime_ns]
+
+    twrec.upload.maybe_verify(cfg, check_now=True)
+    assert not media.exists() and twrec.jobs._verify_queue(cfg) == {}
+
+
+@pytest.mark.parametrize("how", ["different_size", "different_mtime"])
+def test_youtube_only_does_not_delete_replaced_file_without_md5(both, make_job, clock, fake, monkeypatch, how):
+    import os
+    cfg = both()
+    cfg.channels_file.write_text("foo no-ia\n")
+    path = make_job(cfg)
+    monkeypatch.setattr(twrec.upload, "file_md5", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no md5")))
+    assert twrec.upload.process_job(cfg, path, no_progress)
+    media = media_of(cfg)
+    if how == "different_size":
+        media.write_bytes(b"replaced" * 20_000)
+    else:
+        media.write_bytes(b"r" * len(MEDIA))
+        os.utime(media, (1, 1))
+    twrec.upload.maybe_verify(cfg, check_now=True)
+    assert media.exists() and twrec.jobs._verify_queue(cfg) == {}
+
+
+def test_youtube_first_then_ia_computes_md5_later(both, make_job, clock, fake, monkeypatch):
+    cfg = both()
+    path = make_job(cfg)
+    real_md5 = twrec.ia.file_md5
+    md5_calls = []
+    monkeypatch.setattr(twrec.upload, "file_md5", lambda p, progress=None: md5_calls.append(p.name) or real_md5(p, progress))
+
+    assert twrec.upload.process_job(cfg, path, no_progress, only=["youtube"])
+    assert fake.calls == ["youtube"] and md5_calls == [] and path.exists()
+    assert "md5" not in load(path)
+
+    assert twrec.upload.process_job(cfg, path, no_progress, only=["ia"])
+    assert fake.calls == ["youtube", "ia"] and len(md5_calls) == 1 and not path.exists()
+    (entry,) = twrec.jobs._verify_queue(cfg).values()
+    assert entry["md5"] == MD5 and set(entry["targets"]) == {"youtube", "ia"}
+
+    twrec.upload.maybe_verify(cfg, check_now=True)
+    assert not media_of(cfg).exists() and twrec.jobs._verify_queue(cfg) == {}

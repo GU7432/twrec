@@ -674,7 +674,7 @@ const B=n=>{if(n==null||!Number.isFinite(n))return"–";const u=["B","KiB","MiB"
 const R=n=>n==null||!Number.isFinite(n)?"–":(n*8>=1e6?(n*8/1e6).toFixed(1)+" Mbps":(n*8/1e3).toFixed(0)+" kbps");
 const T=s=>{if(s==null||!Number.isFinite(s))return"–";s=Math.max(0,Math.floor(s));const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return(h?h+":":"")+String(m).padStart(h?2:1,"0")+":"+String(x).padStart(2,"0")};
 const D=t=>{if(t==null||!Number.isFinite(t))return"–";const d=new Date(t*1000);return d.toLocaleString(undefined,{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"})};
-const ST={held:["Not uploading",""],uploaded:["Uploaded","ok"],ready:["Queued","wait"],queued:["Queued","wait"],remuxing:["Remuxing","wait"],uploading:["Uploading","wait"],failed:["Failed","bad"],attention:["Needs attention","bad"],recording:["Recording","wait"]};
+const ST={held:["Not uploading",""],uploaded:["Uploaded","ok"],ready:["Queued","wait"],queued:["Queued","wait"],remuxing:["Remuxing","wait"],hashing:["Preparing (MD5)","wait"],uploading:["Uploading","wait"],failed:["Failed","bad"],attention:["Needs attention","bad"],recording:["Recording","wait"]};
 const samples=Object.create(null);
 const TLABEL=Object.assign(Object.create(null),{ia:"IA",youtube:"YouTube"});
 const SWLABEL={upload:"upload",ia:"IA",youtube:"YouTube"};
@@ -924,7 +924,7 @@ function renderState(s){
   let wsum=0,wany=false;
   recs.forEach(c=>{const rt=rate("w:"+c.login,c.bytes,now);c.rate=rt;if(rt!=null){wsum+=rt;wany=true}});
   const rx=s.net?rate("rx",s.net[0],now,10,2):null,tx=s.net?rate("tx",s.net[1],now,10,2):null;
-  let ur=null;if(s.upload&&s.upload.total){ur=rate("u:"+s.upload.file,s.upload.sent,now,10,2)}
+  let ur=null;if(s.upload&&s.upload.total){const ukey="u:"+(s.upload.phase||"uploading")+":"+(s.upload.target||"")+":"+s.upload.file;const sampled=rate(ukey,s.upload.sent,now,10,2);ur=sampled!=null?sampled:(Number.isFinite(s.upload.rate)&&s.upload.rate>0?s.upload.rate:null)}
   s.targets.forEach(t=>{TLABEL[t.target]=t.label});
   const tg=s.targets.map(t=>t.problem?`<span title="${esc(t.problem)}">${esc(t.label)} waiting</span>`:esc(t.label)).join(", ");
   const run=$("run");
@@ -967,13 +967,16 @@ function renderState(s){
   let u="";
   if(s.upload&&s.upload.total>0){
     const p=Math.max(0,Math.min(100,100*s.upload.sent/s.upload.total));
+    const hashing=s.upload.phase==="hashing";
     const to=s.upload.target==="ia"?`IA <a href="https://archive.org/details/${encodeURIComponent(s.upload.identifier||"")}" target="_blank" rel="noopener noreferrer">${esc(s.upload.identifier)}</a>`:`<span class="tag wait">${esc(s.upload.label)}</span>`;
-    u+=`<div class="tile up-card"><div class="up-head"><span class="up-file"><span>${esc(s.upload.file)}</span><span class="mut">→</span>${to}</span><span class="num sm-t"><b style="color:var(--fg)">${p.toFixed(1)}%</b> <span class="mut">· ${B(s.upload.sent)} / ${B(s.upload.total)} · ${ur!=null?R(ur):"…"}${ur>0?" · "+T((s.upload.total-s.upload.sent)/ur)+" left":""}</span></span></div><div class="bar"><i style="width:${p.toFixed(2)}%"></i></div></div>`;
+    const head=hashing?`<span class="tag wait">Preparing (MD5)</span><span>${esc(s.upload.file)}</span>`:`<span>${esc(s.upload.file)}</span><span class="mut">→</span>${to}`;
+    const spd=ur!=null?(hashing?B(ur)+"/s":R(ur)):"…";
+    u+=`<div class="tile up-card"><div class="up-head"><span class="up-file">${head}</span><span class="num sm-t"><b style="color:var(--fg)">${p.toFixed(1)}%</b> <span class="mut">· ${B(s.upload.sent)} / ${B(s.upload.total)} · ${spd}${ur>0?" · "+T((s.upload.total-s.upload.sent)/ur)+" left":""}</span></span></div><div class="bar"><i style="width:${p.toFixed(2)}%"></i></div></div>`;
   }
   const q=s.queue.filter(j=>!(s.upload&&j.file===s.upload.file));
   const failedJobs=q.filter(j=>j.view!=="attention"&&(j.targets||[]).some(t=>t.status==="failed"));
   if(ctl&&q.length){
-    const waiting=q.filter(j=>j.view==="queued"||j.view==="remuxing"||j.view==="uploading").length;
+    const waiting=q.filter(j=>j.view==="queued"||j.view==="remuxing"||j.view==="hashing"||j.view==="uploading").length;
     const parts=[];
     if(waiting)parts.push(`${waiting} waiting`);
     if(failedJobs.length)parts.push(`${failedJobs.length} failed`);
@@ -1027,7 +1030,7 @@ async function tick(){
 }
 
 // Files on disk
-const FC={recording:"wait",remuxing:"wait",uploading:"wait",queued:"wait",failed:"bad",attention:"bad",missing:"bad","uploaded, problem":"bad"};
+const FC={recording:"wait",remuxing:"wait",hashing:"wait",uploading:"wait",queued:"wait",failed:"bad",attention:"bad",missing:"bad","uploaded, problem":"bad"};
 
 function filteredFiles(){
   if(!files)return[];

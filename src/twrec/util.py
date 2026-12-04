@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -84,6 +85,30 @@ def human(n: float) -> str:
 def hms(sec: float) -> str:
     sec = int(sec)
     return f"{sec // 3600:02d}:{sec % 3600 // 60:02d}:{sec % 60:02d}"
+
+
+class RateTracker:
+    """Sliding-window byte rate estimator (bytes/sec) for hashing and upload progress."""
+
+    def __init__(self, window: float = 10.0, step: float = 0.5):
+        self.window, self.step = window, step
+        self._samples: list[tuple[float, int]] = []
+
+    def reset(self) -> None:
+        self._samples.clear()
+
+    def update(self, done: int, now: float | None = None) -> float | None:
+        t = time.monotonic() if now is None else now
+        if not self._samples or done < self._samples[-1][1]:
+            self._samples = [(t, done)]
+            return None
+        if t - self._samples[-1][0] >= self.step:
+            self._samples.append((t, done))
+            while len(self._samples) > 2 and t - self._samples[1][0] >= self.window:
+                self._samples.pop(0)
+        dt = t - self._samples[0][0]
+        delta = done - self._samples[0][1]
+        return delta / dt if dt > 0 and delta > 0 else None
 
 
 def parse_time(s: str) -> datetime:
