@@ -172,6 +172,53 @@ def test_twrec_stop_now(watcher, tmp_path):
     assert_clean(w, tmp_path)
 
 
+def wait_stopping(cfg, timeout=5):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if twrec.stopping.read_state(cfg).get("stopping"):
+            return
+        time.sleep(0.05)
+    raise AssertionError("watcher never entered stopping state")
+
+
+def test_twrec_stop_now_when_already_stopping_still_finalizes(watcher, tmp_path):
+    w = watcher("slow", stop_timeout=30)
+    os.kill(w.pid, signal.SIGTERM)
+    wait_stopping(w.cfg)
+    start = time.monotonic()
+    twrec.stopping.stop_watcher(w.cfg, now=True)
+    assert time.monotonic() - start < 3
+    w.proc.wait(timeout=5)
+    assert w.proc.returncode == 0  # must not escalate to stage-3 os._exit(130)
+    assert_clean(w, tmp_path)
+
+
+def test_twrec_stop_when_already_stopping_does_not_escalate(watcher, tmp_path):
+    w = watcher("slow", stop_timeout=2)
+    os.kill(w.pid, signal.SIGTERM)
+    wait_stopping(w.cfg)
+    start = time.monotonic()
+    twrec.stopping.stop_watcher(w.cfg, now=False)
+    took = time.monotonic() - start
+    w.proc.wait(timeout=5)
+    out = w.proc.stdout.read()
+    assert took >= 1.5 and "Stopping now (asked to)" not in out
+    assert "Stopping now (still busy after 2 s)" in out
+    assert_clean(w, tmp_path)
+
+
+def test_twrec_stop_now_handles_process_already_gone(watcher, tmp_path, monkeypatch, capsys):
+    w = watcher("good")
+    real_kill = os.kill
+    monkeypatch.setattr(os, "kill", lambda pid, sig: (_ for _ in ()).throw(ProcessLookupError()))
+    try:
+        twrec.stopping.stop_watcher(w.cfg, now=True)
+        assert capsys.readouterr().out.strip() == "Stopped"
+    finally:
+        monkeypatch.setattr(os, "kill", real_kill)
+        stop(w, signal.SIGTERM)
+
+
 def test_twrec_stop_never_signals_another_process(watcher, tmp_path, monkeypatch):
     w = watcher("good")
     other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
@@ -270,3 +317,43 @@ def test_remux_stopped_by_twrec_is_not_counted(make_cfg, make_job, monkeypatch, 
         assert job["status"] == "ready" and "interrupted" not in job
     else:  # stopped by someone else, again and again: given up on
         assert job["status"] == "attention"
+
+
+@pytest.mark.parametrize("stopping", [False, True])
+def test_remux_sigkilled_during_stop_now_does_not_need_attention(make_cfg, make_job, monkeypatch, stopping):
+    import shutil
+    cfg = make_cfg("remux_mp4 = true")
+    path = make_job(cfg)
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(twrec.jobs, "run", lambda cmd, **kw: SimpleNamespace(returncode=-signal.SIGKILL, stderr=""))
+    if stopping:
+        twrec.util.STOP.set()
+    twrec.jobs.remux_only(cfg, path)
+    job = load(path)
+    if stopping:  # twrec itself SIGKILLed ffmpeg in phase="now": try again next run
+        assert job["status"] == "ready" and "interrupted" not in job
+    else:  # external SIGKILL / OOM: needs attention
+        assert job["status"] == "attention"
+
+
+def test_signal_does_not_deadlock_while_lock_is_held(make_cfg, monkeypatch):
+    import twrec.recorder
+    cfg = make_cfg()
+    watcher = twrec.recorder.Watcher(cfg, upload=False)
+    fds_before = len(os.listdir("/proc/self/fd"))
+    seen = []
+
+    def tick():
+        # Hold the non-reentrant locks that signal handlers must never contend on
+        with watcher.lock, watcher.wake_ev._cond:
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(0.02)
+        deadline = time.monotonic() + 2
+        while not watcher.stop_ev.is_set() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        seen.append(watcher.stop_ev.is_set())
+
+    monkeypatch.setattr(watcher, "_tick", tick)
+    watcher.run()
+    assert seen == [True]
+    assert len(os.listdir("/proc/self/fd")) == fds_before

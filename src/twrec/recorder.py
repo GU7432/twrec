@@ -135,6 +135,7 @@ class Segment:
         self.job_path = folder / f"{stem}.job.json"
         self.log = None
         self.stopped = False
+        self._stop_lock = threading.Lock()
         self.lock = try_lock(lock_path(self.job_path))
         try:
             self._start(now, stream, token, duration, item)
@@ -197,9 +198,10 @@ class Segment:
     def stop(self) -> None:
         """Ask streamlink to finish: one SIGINT, so that it can close its file and clean up. A second
         one would make it skip that, so only stopping now (Watcher._shutdown) sends another."""
-        if self.running() and not self.stopped:
-            self.stopped = True
-            self.proc.send_signal(signal.SIGINT)
+        with self._stop_lock:
+            if not self.stopped and self.running():
+                self.stopped = True
+                self.proc.send_signal(signal.SIGINT)
 
     def finish(self) -> bool:
         """Wait for the process to exit and finalize the file. Returns whether a valid file was produced."""
@@ -261,6 +263,8 @@ class Session(threading.Thread):
         dur = self.cfg.segment + self.cfg.overlap if self.cfg.segment else 0
         seg = Segment(self.cfg, self.login, stream, self.w.twitch.auth_token, dur, self.item)
         self.active.append(seg)  # first of all: streamlink is running now, so _abort must know about it
+        if self.stop_ev.is_set():  # stop arrived while streamlink was starting
+            seg.stop()
         self.current = seg
         if self.item is None:
             self.item = {"identifier": job_identifier(self.cfg, seg.job), "date": seg.job["date"]}
@@ -298,6 +302,8 @@ class Session(threading.Thread):
 
     def _run(self) -> None:
         stream = self.stream
+        if self.stop_ev.is_set():
+            return
         log.info("[%s] Recording started: %s", self.login, stream["title"])
         seg = self._new_segment(stream)
         while True:
@@ -317,7 +323,7 @@ class Session(threading.Thread):
             except Exception as e:
                 log.warning("[%s] Live check before new segment failed (%s); starting it anyway", self.login, e)
                 fresh = stream
-            if not fresh:
+            if self.stop_ev.is_set() or not fresh:
                 break
             if fresh["id"] != stream["id"]:
                 log.info("[%s] New stream detected: %s", self.login, fresh["title"])
@@ -357,21 +363,53 @@ class Watcher:
         self.state_error = False
         self.lock = threading.Lock()
         self.stops = 0                  # stop requests so far: Ctrl+C, SIGTERM, SIGHUP, q, `twrec stop`
-        self.now_ev = threading.Event()  # the second one: stop now
+        self._stops_lock = threading.Lock()
+        self._stop_w: int | None = None
+        self.now_ev = threading.Event()  # the second one (or SIGUSR1): stop now
         self.activity: str | None = None  # the file the worker is busy with
         self.worker_thread: threading.Thread | None = None
         self.keys: Keys | None = None
 
-    def request_stop(self, *_) -> None:
-        """The first request stops cleanly, the second stops now (streamlink no longer gets to clean up),
-        the third exits at once. Also a signal handler: nothing here may log (it could deadlock)."""
-        self.stops += 1
-        if self.stops == 1:
-            self.stop_ev.set()
-        elif self.stops == 2:
-            self.now_ev.set()
-        else:
-            self._exit_at_once()
+    def _on_signal(self, sig=None, *_) -> None:
+        """Signal handler (and Keys callback): only writes to a non-blocking pipe so it can never
+        deadlock on a Python lock."""
+        w = self._stop_w
+        if w is not None:
+            with suppress(OSError):
+                os.write(w, b"N" if sig == signal.SIGUSR1 else b"S")
+
+    def _stop_loop(self, r_fd: int) -> None:
+        """Dispatch stop requests off the signal handler thread."""
+        try:
+            while True:
+                try:
+                    data = os.read(r_fd, 64)
+                except OSError:
+                    break
+                if not data:
+                    break
+                for b in data:
+                    self.request_stop(now=(b == ord("N")))
+        finally:
+            with suppress(OSError):
+                os.close(r_fd)
+
+    def request_stop(self, *_, now: bool = False) -> None:
+        """The first request stops cleanly, the second (or now=True, from SIGUSR1) stops now
+        (streamlink no longer gets to clean up), the third exits at once."""
+        with self._stops_lock:
+            if now:
+                self.stops = max(self.stops, 2)
+                self.stop_ev.set()
+                self.now_ev.set()
+            else:
+                self.stops += 1
+                if self.stops == 1:
+                    self.stop_ev.set()
+                elif self.stops == 2:
+                    self.now_ev.set()
+                else:
+                    self._exit_at_once()
         self.wake_ev.set()
 
     def _exit_at_once(self) -> None:
@@ -379,7 +417,8 @@ class Watcher:
         finalizes them (as after kill -9, but without leaving streamlink behind)."""
         for seg in self._segments():
             if seg.running():
-                seg.proc.kill()
+                with suppress(OSError):
+                    seg.proc.kill()
         stop_children(signal.SIGKILL)
         if self.keys:
             self.keys.restore()
@@ -545,39 +584,45 @@ class Watcher:
 
     def run(self, web: str | None = None) -> None:
         cfg = self.cfg
+        listen = parse_listen(web) if web else None
         cfg.output_dir.mkdir(parents=True, exist_ok=True)
         lock = try_lock(cfg.lock_file)
         if lock is None:
             sys.exit("Another `twrec run` is already running (see `twrec status`, or stop it with `twrec stop`)")
         os.ftruncate(lock, 0)
         os.write(lock, f"{os.getpid()}\n".encode())  # for `twrec stop` and `twrec status`
-        if web:
-            host, port = parse_listen(web)
-            threading.Thread(target=serve_web, args=(cfg, host, port), daemon=True,
-                             name="web").start()
-        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):  # SIGHUP: the terminal was closed
-            if sig == signal.SIGHUP and signal.getsignal(sig) == signal.SIG_IGN:
-                continue  # started with nohup: keep running
-            signal.signal(sig, self.request_stop)
-        seg = (f"segments every {hms(cfg.segment)}, {cfg.overlap}s overlap" if cfg.segment
-               else "no segmenting")
-        log.info("Watching %d channels (checking every %ds, %s), IA upload: %s",
-                 len(cfg.channels()), cfg.check_interval, seg, "on" if self.upload else "off")
-        for p in leftover_processes(cfg):
-            log.warning("%s; twrec leaves that file alone until it is done. Stop it with `twrec stop --leftovers`",
-                        describe_leftover(p).strip())
-        if cfg.remux_mp4:
-            for tool in ("ffmpeg", "ffprobe"):
-                if not shutil.which(tool):
-                    log.warning("%s not found: recordings will need attention instead of being uploaded "
-                                "(install it, or set remux_mp4 = false)", tool)
-        if self.upload or cfg.remux_mp4:
-            self.worker_thread = threading.Thread(target=self.worker, daemon=True, name="worker")
-            self.worker_thread.start()
-        self.keys = Keys(self.request_stop)
-        if self.keys.start():
-            log.info("Press q to stop (or Ctrl+C)")
+        r_fd, w_fd = os.pipe()
+        os.set_blocking(w_fd, False)
+        self._stop_w = w_fd
+        stop_thread = threading.Thread(target=self._stop_loop, args=(r_fd,), daemon=True, name="stopper")
+        stop_thread.start()
+        prev_sigs = {}
         try:
+            if listen:
+                threading.Thread(target=serve_web, args=(cfg, *listen), daemon=True,
+                                 name="web").start()
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGUSR1):  # SIGHUP: the terminal was closed
+                if sig == signal.SIGHUP and signal.getsignal(sig) == signal.SIG_IGN:
+                    continue  # started with nohup: keep running
+                prev_sigs[sig] = signal.signal(sig, self._on_signal)
+            seg = (f"segments every {hms(cfg.segment)}, {cfg.overlap}s overlap" if cfg.segment
+                   else "no segmenting")
+            log.info("Watching %d channels (checking every %ds, %s), IA upload: %s",
+                     len(cfg.channels()), cfg.check_interval, seg, "on" if self.upload else "off")
+            for p in leftover_processes(cfg):
+                log.warning("%s; twrec leaves that file alone until it is done. Stop it with `twrec stop --leftovers`",
+                            describe_leftover(p).strip())
+            if cfg.remux_mp4:
+                for tool in ("ffmpeg", "ffprobe"):
+                    if not shutil.which(tool):
+                        log.warning("%s not found: recordings will need attention instead of being uploaded "
+                                    "(install it, or set remux_mp4 = false)", tool)
+            if self.upload or cfg.remux_mp4:
+                self.worker_thread = threading.Thread(target=self.worker, daemon=True, name="worker")
+                self.worker_thread.start()
+            self.keys = Keys(self._on_signal)
+            if self.keys.start():
+                log.info("Press q to stop (or Ctrl+C)")
             while not self.stop_ev.is_set():
                 self._tick()
                 self.wake_ev.wait(5)  # wake immediately when a recording ends or a stop signal arrives
@@ -586,7 +631,16 @@ class Watcher:
                 self._shutdown()
             finally:
                 cfg.state_file.unlink(missing_ok=True)
-                self.keys.restore()
+                if self.keys:
+                    self.keys.restore()
+                for sig, prev in prev_sigs.items():
+                    if prev is not None:
+                        signal.signal(sig, prev)
+                w, self._stop_w = self._stop_w, None
+                if w is not None:
+                    with suppress(OSError):
+                        os.close(w)
+                stop_thread.join(timeout=1)
                 unlock(lock)
 
     def _waiting(self, recs: list[Session]) -> list[str]:
@@ -626,13 +680,16 @@ class Watcher:
         waiting = self._waiting(recs)
         while waiting:
             now = time.time()
-            if phase == "clean" and (self.now_ev.is_set() or now - start >= cfg.stop_timeout):
+            active_segs = [seg for r in recs for seg in list(r.active) if seg.running()]
+            # If stopping now right away (e.g. `twrec stop --now`), wait briefly so streamlink handles
+            # the first SIGINT (closing its file) before the second one arrives (and is not coalesced).
+            now_ready = self.now_ev.is_set() and (not active_segs or now - start >= 0.3)
+            if phase == "clean" and (now_ready or now - start >= cfg.stop_timeout):
                 phase, phase_at = "now", now
                 log.warning("Stopping now (%s): %s", "asked to" if self.now_ev.is_set() else
                             f"still busy after {cfg.stop_timeout} s", ", ".join(waiting))
-                for seg in (seg for r in recs for seg in list(r.active)):
-                    if seg.running():
-                        seg.proc.send_signal(signal.SIGINT)  # a second SIGINT: streamlink skips its cleanup
+                for seg in active_segs:
+                    seg.proc.send_signal(signal.SIGINT)  # a second SIGINT: streamlink skips its cleanup
                 stop_children(signal.SIGKILL)
             elif phase == "now" and now - phase_at >= 5:
                 phase, phase_at = "kill", now
@@ -652,7 +709,7 @@ class Watcher:
                 self.write_state({"since": start, "waiting": waiting, "phase": phase})
             except Exception:
                 pass
-            self.wake_ev.wait(0.5)
+            self.wake_ev.wait(0.1 if phase == "clean" and self.now_ev.is_set() else 0.5)
             self.wake_ev.clear()
             waiting = self._waiting(recs)
         log.info("Stopped in %d s. Files not yet uploaded will be uploaded on the next run.", time.time() - start)
