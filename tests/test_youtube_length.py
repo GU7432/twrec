@@ -80,6 +80,10 @@ def test_length_settings(make_cfg):
         make_cfg(ia='[youtube]\nmax_duration = "12h1s"')
     with pytest.raises(SystemExit, match="max_duration"):
         make_cfg(ia='[youtube]\nmax_duration = "soon"')
+    with pytest.raises(SystemExit, match="max_duration"):
+        make_cfg(ia="[youtube]\nmax_duration = -1")
+    with pytest.raises(SystemExit, match="max_duration"):
+        make_cfg(ia="[youtube]\nmax_duration = true")
     with pytest.raises(SystemExit, match="too_long"):
         make_cfg(ia='[youtube]\ntoo_long = "skip"')
 
@@ -205,20 +209,26 @@ def test_blocked_file_waits_until_the_settings_change(long_yt, monkeypatch):
     monkeypatch.setattr(f.cfg, "yt_too_long", "split")
     assert not twrec.upload.is_blocked(f.cfg, "youtube", state)
     assert twrec.upload.is_due(f.cfg, "youtube", state, 0)
+    assert not twrec.web.web_snapshot(f.cfg)["queue"][0]["targets"][0].get("blocked")
+    assert not twrec.web.web_files(f.cfg)["files"][0]["targets"][0].get("blocked")
     monkeypatch.setattr(f.cfg, "yt_too_long", "block")
     monkeypatch.setattr(f.cfg, "yt_max_duration", 14 * HOUR)
     assert twrec.upload.is_due(f.cfg, "youtube", state, 0)
+    assert not twrec.web.web_snapshot(f.cfg)["queue"][0]["targets"][0].get("blocked")
 
 
 # ───────────── too_long = "split", with the real ffmpeg ─────────────
 
 
-def make_video(path, seconds=20):
+def make_video(path, seconds=20, ts_offset=None):
     """A video with B-frames (decode order differs from display order), a keyframe every 2 s, and audio."""
+    extra = ["-movflags", "+faststart"] if path.suffix == ".mp4" else []
+    if ts_offset is not None:
+        extra += ["-output_ts_offset", str(ts_offset)]
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=30",
                     "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", str(seconds),
-                    "-g", "60", "-bf", "2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", *(
-                        ["-movflags", "+faststart"] if path.suffix == ".mp4" else []), str(path)], check=True)
+                    "-g", "60", "-bf", "2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                    *extra, str(path)], check=True)
 
 
 @pytest.fixture(scope="session")
@@ -375,6 +385,30 @@ def test_ts_file_is_uploaded_in_exact_parts(split_yt):
     y = split_yt(".ts")
     assert twrec.upload.process_job(y.cfg, y.path, any_progress)
     assert_exact(y)
+
+
+@needs_ffmpeg
+def test_ts_with_large_start_time_is_uploaded_in_exact_parts(split_yt, tmp_path):
+    """Twitch .ts recordings start at the stream's PTS (often thousands of seconds): input -ss / -to must
+    be relative to start_time, both below and above MARGIN."""
+    src = tmp_path / "offset.ts"
+    make_video(src, seconds=40, ts_offset=5000)
+    data = src.read_bytes()
+    y = split_yt(".ts")
+    y.cfg.yt_max_duration = 15
+    (y.path.parent / "rec_1.ts").write_bytes(data)
+    y.original = data
+    assert twrec.upload.process_job(y.cfg, y.path, any_progress)
+    assert_exact(y, n=3)
+
+
+def test_zero_duration_over_size_limit_fails_cleanly(long_yt, monkeypatch):
+    f = long_yt(duration=0.0)
+    monkeypatch.setattr(twrec.youtube, "MAX_BYTES", 1)
+    assert twrec.upload.process_job(f.cfg, f.path, no_progress)
+    state = yt_state(f.path)
+    assert state["status"] == "failed" and "cannot read its length" in state["error"]
+    assert f.sessions == 0
 
 
 def test_dropped_connection_carries_on(split_yt, clock):

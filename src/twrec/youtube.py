@@ -648,15 +648,16 @@ class PartStream:
     """ffmpeg writing the part [lo, hi) of media (None: from its start / to its end) to a pipe as a
     fragmented mp4: read() it, then check() it. Use it in a with block."""
 
-    def __init__(self, media: Path, streams: list[dict], lo: float | None, hi: float | None):
+    def __init__(self, media: Path, streams: list[dict], lo: float | None, hi: float | None, start: float = 0.0):
         self.streams, self.lo, self.hi = streams, lo, hi
         drop = ([f"lt(pts*tb\\,{lo!r})"] if lo is not None else []) + ([f"gte(pts*tb\\,{hi!r})"] if hi is not None else [])
         maps = [x for st in streams for x in ("-map", f"0:{st['index']}")] + ["-c", "copy"]
         cmd = ["ffmpeg", "-nostdin", "-loglevel", "error"]
+        # Input -ss / -to are relative to the file's start_time, even with -copyts (matters for .ts files)
         if lo is not None:
-            cmd += ["-ss", f"{max(0.0, lo - MARGIN):.6f}"]
+            cmd += ["-ss", f"{max(0.0, lo - start - MARGIN):.6f}"]
         if hi is not None:
-            cmd += ["-to", f"{hi + MARGIN:.6f}"]
+            cmd += ["-to", f"{max(0.0, hi - start + MARGIN):.6f}"]
         cmd += ["-copyts", "-i", str(media), *maps]
         for i, st in enumerate(streams):
             # Giving -bsf replaces the filter that ffmpeg adds by itself for AAC from a .ts
@@ -821,7 +822,7 @@ def upload(cfg: Config, job: dict, state: dict, media: Path, progress, save) -> 
         if cfg.yt_too_long == "block":
             raise UploadError(f"{why}: not uploaded to YouTube (too_long = \"block\"); set too_long = \"split\" "
                               "to upload it in parts, or upload it yourself", blocked=policy(cfg))
-        if duration is None:  # too large, but without its length it cannot be cut by time
+        if not duration:  # too large, but without a positive length it cannot be cut by time
             raise UploadError(f"{why}, and ffprobe cannot read its length to cut it into parts")
         if not ffmpeg_can_split():
             raise UploadError(f"{why}: uploading it in parts needs FFmpeg 5.0 or later (installed: "
@@ -866,10 +867,10 @@ def upload_part(cfg: Config, job: dict, split: dict, i: int, media: Path, progre
     part, n = split["parts"][i - 1], len(split["parts"])
     label = f"{i}/{n}"
     edges = part_edges(split)
-    expect = max(1, int(split["of"][1] * (edges[i] - edges[i - 1]) / split["duration"]))  # about its size
     if split.get("known_size") and "size" not in part:
         measure_part(split, i, media, progress)
         save()
+    expect = part.get("size") or max(1, int(split["of"][1] * (edges[i] - edges[i - 1]) / split["duration"]))  # about its size
     for _ in range(3):
         sess, at = part.get("session"), None
         if (sess and sess.get("of") == [*split["of"], i, n] and time.time() - sess.get("created", 0) < SESSION_MAX_AGE
@@ -913,7 +914,7 @@ def measure_part(split: dict, i: int, media: Path, progress) -> None:
     expect = max(1, int(split["of"][1] / n))
     h = hashlib.sha256()
     try:
-        with PartStream(media, split["streams"], edges[i - 1], edges[i]) as ps:
+        with PartStream(media, split["streams"], edges[i - 1], edges[i], split["start"]) as ps:
             while data := ps.read(1 << 20):
                 check_stop()
                 h.update(data)
@@ -940,7 +941,7 @@ def stream_part(cfg: Config, split: dict, i: int, media: Path, sess: dict, at: i
         progress(min(done, expect), expect, phase="uploading", part=label)
 
     try:
-        with PartStream(media, split["streams"], edges[i - 1], edges[i]) as ps:
+        with PartStream(media, split["streams"], edges[i - 1], edges[i], split["start"]) as ps:
             buf, base, h, eof = bytearray(), 0, hashlib.sha256(), False  # buf holds the bytes from base on
 
             def fill(want: int) -> None:
@@ -985,6 +986,8 @@ def stream_part(cfg: Config, split: dict, i: int, media: Path, sess: dict, at: i
                 size = len(buf) if final else CHUNK
                 if final:  # only the last bytes make it a video: check the part first
                     packets = ps.check(label)
+                    if size == 0:
+                        raise Restart("the part came out shorter than before")
                     if i == n:
                         got = Counter()
                         for p in split["parts"][:-1]:

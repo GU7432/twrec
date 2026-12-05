@@ -91,10 +91,18 @@ DURATION_RE = re.compile(r"^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$")
 
 def parse_duration(s, what: str = "segment length") -> int:
     """'2h' / '90m' / '1h30m' / '45s' or a bare number (seconds) -> seconds; empty -> 0 (no segmenting)."""
+    if isinstance(s, bool):
+        sys.exit(f"Cannot parse {what}: {s!r} (e.g. 2h, 90m, 1h30m)")
     if not s:
         return 0
     if isinstance(s, (int, float)) or str(s).isdigit():
-        return int(s)
+        try:
+            n = int(s)
+        except (ValueError, OverflowError):
+            n = -1
+        if (isinstance(s, (int, float)) and s < 0) or n < 0:
+            sys.exit(f"Cannot parse {what}: {s!r} (e.g. 2h, 90m, 1h30m)")
+        return n
     m = DURATION_RE.match(str(s).strip().lower())
     if not m or not any(m.groups()):
         sys.exit(f"Cannot parse {what}: {s!r} (e.g. 2h, 90m, 1h30m)")

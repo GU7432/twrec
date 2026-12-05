@@ -24,7 +24,7 @@ from urllib.parse import parse_qs, urlparse
 from .config import MASTER, TARGET_LABELS, TARGETS, Config, read_channel_opts
 from .jobs import _derive_queue, _verify_queue, job_view, list_jobs, local_files, verify_view, watcher_pid
 from .stopping import cli_stopping
-from .upload import target_link, target_links, target_problem
+from .upload import is_blocked, target_link, target_links, target_problem
 from .util import fsize, parse_time, read_jsonl
 from .web_control import COOKIE_NAME, MAX_BODY_BYTES, WebControl, check_same_origin
 from .youtube import token_info
@@ -57,7 +57,7 @@ def net_bytes() -> list[int] | None:
     return [rx, tx]
 
 
-def target_views(per: list[dict], now: float) -> list[dict]:
+def target_views(per: list[dict], now: float, cfg: Config | None = None) -> list[dict]:
     """The state of each upload target of a file, for the page."""
     out = []
     for t in per:
@@ -72,7 +72,8 @@ def target_views(per: list[dict], now: float) -> list[dict]:
                 v["problem"] = t["problem"]
         if t.get("error"):
             v["error"] = str(t["error"])[:400]
-        if v["status"] == "failed" and t.get("blocked"):
+        blocked = is_blocked(cfg, t["target"], t) if cfg is not None else bool(t.get("blocked"))
+        if v["status"] == "failed" and blocked:
             v.update(attempts=t.get("attempts", 0), blocked=True)  # not retried until the settings change
         elif v["status"] == "failed":
             v.update(attempts=t.get("attempts", 0), next_try_in=max(0, t.get("next_try", 0) - now))
@@ -144,7 +145,7 @@ def web_snapshot(cfg: Config) -> dict:
     views = {}
     for p, j in jobs:
         status, per = job_view(j, cfg.channel_targets(j.get("login"), opts))
-        views[str(p)] = status, target_views(per, now)
+        views[str(p)] = status, target_views(per, now, cfg)
     job_status = {Path(j.get("file", "")).stem: (j, views[str(p)]) for p, j in jobs}
     verify = {Path(k).stem: verify_view(cfg, e) for k, e in _verify_queue(cfg).items()} \
         if cfg.verify_file.exists() else {}
@@ -163,9 +164,9 @@ def web_snapshot(cfg: Config) -> dict:
                 "; ".join(f"{t['label']}: {t['error']}" for t in per if t.get("error"))[:400]
         elif done:
             h["upload"] = "uploaded"
-            per = target_views([{"target": t, "status": "done", **u} for t, u in done.items()], now)
+            per = target_views([{"target": t, "status": "done", **u} for t, u in done.items()], now, cfg)
             if stem in verify:  # still waiting for a target to verify it
-                per = target_views(verify[stem][1], now)
+                per = target_views(verify[stem][1], now, cfg)
         else:
             h["upload"], per = "", []
         h["targets"] = per
@@ -214,7 +215,7 @@ def web_files(cfg: Config) -> dict:
     files = []
     for e in local_files(cfg):
         f = {"login": e["login"], "date": e["date"], "file": e["path"].name, "size": e["size"],
-             "status": e["status"], "identifier": e["identifier"], "targets": target_views(e["targets"], now),
+             "status": e["status"], "identifier": e["identifier"], "targets": target_views(e["targets"], now, cfg),
              "unuploaded": bool(e["job"] and e["status"] != "missing"),
              "busy": e["status"] in ("recording", "remuxing", "hashing", "uploading")}
         if e["status"] == "attention":
