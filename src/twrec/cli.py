@@ -37,6 +37,7 @@ from .jobs import (
     verify_view,
     watcher_pid,
 )
+from .douyin import Douyin, describe, is_douyin
 from .recorder import Twitch, Watcher
 from .stopping import (
     cli_stopping,
@@ -61,7 +62,8 @@ def cmd_init(args) -> None:
         print(f"Created {cfg_path}; fill in your IA keys")
     ch = cfg_path.resolve().parent / "channels.txt"
     if not ch.exists():
-        ch.write_text("# One Twitch channel per line (login name or URL)\n", "utf-8")
+        ch.write_text("# One channel per line: a Twitch login or URL, or a Douyin room as douyin:<room number>\n"
+                      "# or https://live.douyin.com/<room number>\n", "utf-8")
         print(f"Created {ch}")
 
 
@@ -263,9 +265,20 @@ def cmd_check(args) -> None:
     cfg = Config(Path(args.config))
     logins = [parse_login(c) for c in args.channels] if args.channels else cfg.channels()
     logins = [l for l in logins if l]
-    for login, s in Twitch(cfg.auth_token).check(logins).items():
-        if s:
-            print(f"● {login:<20} live  {s['title']}  [{s['game']}]  since {s['created_at']}")
+    tw = [l for l in logins if not is_douyin(l)]
+    dy = [l for l in logins if is_douyin(l)]
+    live = Twitch(cfg.auth_token).check(tw) if tw else {}
+    if dy:
+        live.update(Douyin(cfg.douyin_interval, cfg.douyin_quality, cfg.douyin_min_height).check(dy, force=True))
+    for login in logins:
+        if login not in live:
+            print(f"? {login:<20} could not be checked (see the warning above)")
+        elif s := live[login]:
+            if s.get("candidates"):  # Douyin
+                best = s["candidates"][0]
+                print(f"● {login:<20} live  {s['display_name']}: {s['title']}  (best stream: {describe(best)})")
+            else:
+                print(f"● {login:<20} live  {s['title']}  [{s['game']}]  since {s['created_at']}")
         else:
             print(f"○ {login:<20} offline")
 
@@ -483,7 +496,7 @@ def cmd_run(args) -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(prog="twrec", description="Record Twitch live streams and upload them to the Internet Archive and/or YouTube")
+    p = argparse.ArgumentParser(prog="twrec", description="Record Twitch and Douyin live streams and upload them to the Internet Archive and/or YouTube")
     p.add_argument("-c", "--config", default="config.toml", help="config file path (default: ./config.toml)")
     p.add_argument("-v", "--verbose", action="store_true")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -542,7 +555,7 @@ def main() -> None:
     how.add_argument("--retry", action="store_true", help="remux and check it again now")
     how.add_argument("--use", metavar="MP4", help="use this mp4 instead (copied; the .ts is kept). You must make "
                      "sure that it is complete: it is only checked to have video and audio")
-    how.add_argument("--upload-ts", action="store_true", help="upload the .ts itself")
+    how.add_argument("--upload-ts", action="store_true", help="upload the recording (.ts or .flv) itself")
     v.set_defaults(fn=cmd_resolve)
     c = sub.add_parser("check", help="check who is live now (no recording)")
     c.add_argument("channels", nargs="*")

@@ -434,7 +434,7 @@ class _Chunk:
 
 def start_session(cfg: Config, job: dict, media: Path, size: int | None, part: tuple[int, int] | None = None) -> str:
     """Start a resumable upload of size bytes (None: not known yet, see stream_part)."""
-    ctype = "video/mp4" if media.suffix == ".mp4" or part else "video/mp2t" if media.suffix == ".ts" else "video/*"
+    ctype = "video/mp4" if media.suffix == ".mp4" or part else "video/mp2t" if media.suffix == ".ts" else "video/x-flv" if media.suffix == ".flv" else "video/*"
     body = video_body(cfg, job, part)
     headers = {"Content-Type": "application/json; charset=UTF-8", "X-Upload-Content-Type": ctype}
     if size is not None:

@@ -2,9 +2,9 @@
 
 [English](README.md) | 繁體中文
 
-Twitch 直播監控錄製，錄完自動上傳 Internet Archive 和／或 YouTube。純 CLI，以 Python 撰寫（`src/twrec/`）。
+Twitch 與[抖音](#抖音)直播監控錄製，錄完自動上傳 Internet Archive 和／或 YouTube。純 CLI，以 Python 撰寫（`src/twrec/`）。
 
-- 開播檢測：Twitch GQL 批次查詢（做法取自 [biliup](https://github.com/biliup/biliup)），一次最多 30 個頻道
+- 開播檢測：Twitch GQL 批次查詢（做法取自 [biliup](https://github.com/biliup/biliup)），一次最多 30 個頻道；抖音直播間逐一讀取網頁
 - 錄製：streamlink（內建 Twitch 廣告過濾），可選擇分段
 - 上傳：直接打 IA S3 API 與 YouTube Data API；每個[上傳目標](#上傳目標與-youtube)分開追蹤，失敗會以指數退避重試，還沒傳完的檔案重啟後會再處理（YouTube 會從中斷處續傳；中斷的 IA 上傳會從頭開始，IA 不支援續傳）
 - 依賴：`streamlink`；除非設定 `remux_mp4 = false`，否則也需要 `ffmpeg`（含 `ffprobe`；錄完後無損轉 mp4，沒開上傳的頻道也會轉。確認 mp4 內容完整後才會刪除 `.ts`，否則會標成[需要處理](#轉檔失敗時)）
@@ -37,6 +37,28 @@ uv run twrec web-token [--rotate]    # 顯示或重新產生網頁操作 token
 ```
 
 想常駐的話，用 tmux 或 systemd user service 執行 `uv run --project /path/to/twrec twrec -c /path/to/config.toml run` 即可（能正常停止的 systemd 設定見[停止](#停止)）。
+
+## 抖音
+
+抖音直播間可以和 Twitch 頻道一起錄。直播間寫成 `douyin:<房間號>` 或直播間網址，會存成 `douyin-<房間號>`，這也是檔名與 item 名稱裡的 `{login}`（`{name}` 是主播暱稱，`{platform}` 是 `Douyin`）：
+
+```sh
+uv run twrec add douyin:555976133980 https://live.douyin.com/123456789
+uv run twrec check douyin:555976133980   # 是否開播：● douyin-555976133980  live  7u: 听歌  (best stream: origin 1080p 6.1 Mbps h264)
+```
+
+```toml
+[douyin]
+check_interval = 60   # 每個直播間一次網頁請求：最多這麼頻繁檢查一次（秒）
+quality = "best"      # 解析度最高、其次位元率最高；或依序列出名稱，例如 "origin,uhd,hd"
+min_height = 0        # 例如 1080：最佳串流低於此解析度時，開錄前再讀幾次直播間網頁
+```
+
+- 開播檢測讀取每個直播間的網頁（`live.douyin.com/<房間號>`），和 streamlink 的抖音 plugin 做法相同，不需要帳號，也不用簽章 API。直播已結束、但抖音仍回報開播並給回放串流的直播間，視為未開播（同 biliup）
+- 網頁會列出每個畫質的實際解析度與位元率（origin、uhd、hd、sd、ld、md）。每次請求列出的畫質不一定相同，名稱也不一定對應解析度（曾看到 `origin` 指向 720p），所以 `best` 依解析度與位元率挑選，開錄前最多讀 3 次網頁再決定。選到的串流會寫進 log，並記在 job 的 `quality`。主播本身送出的畫質就是上限
+- 抖音給的是 FLV：錄製檔為 `.flv`，和 `.ts` 一樣轉成 mp4（H.264 + AAC；實測 1080p30、每 2 秒一個 keyframe，[YouTube 超長拆分](#超過單一影片長度上限的檔案)照常運作）
+- 中國大陸以外的 IP、或請求太頻繁時，抖音可能會擋。讀不到的直播間會記下警告並保留上次的狀態，不影響其他頻道
+- 只支援直播間網址，不支援使用者主頁或 `v.douyin.com` 短網址
 
 ## 上傳開關
 
@@ -199,8 +221,8 @@ enabled = true
 client_id = "….apps.googleusercontent.com"
 client_secret = "…"
 title = "{name} {date}{part_suffix} | {title}"   # 超過 100 字會被截斷
-description = "Twitch stream by {name} on {date}\n{title}"
-tags = ["{login}", "Twitch", "VOD"]
+description = "{platform} stream by {name} on {date}\n{title}"   # {platform}：Twitch 或 Douyin
+tags = ["{login}", "{platform}", "VOD"]
 category_id = "20"           # 20 = 遊戲
 privacy = "private"          # private / unlisted / public
 made_for_kids = false
@@ -336,8 +358,8 @@ ia upload <直播主>-<YYYY-MM-DD> <檔案.mp4> \
 
 ## 其他檔案
 
-- `channels.txt`：頻道清單，一行一個（登入名或網址），後面可加上關閉的開關（`no-upload`、`no-ia`、`no-youtube`），`#` 之後是註解
-- `recordings/<頻道>/`：錄製中的檔案叫做 `rec_*.ts`，錄完才改名；旁邊的 `*.job.json` 記錄上傳狀態
+- `channels.txt`：頻道清單，一行一個（Twitch 登入名或網址，或 `douyin:<房間號>`／抖音直播間網址），後面可加上關閉的開關（`no-upload`、`no-ia`、`no-youtube`），`#` 之後是註解
+- `recordings/<頻道>/`：錄製中的檔案叫做 `rec_*.ts`（抖音為 `rec_*.flv`），錄完才改名；旁邊的 `*.job.json` 記錄上傳狀態
 - `uploaded.jsonl`：上傳紀錄，每個檔案的每個目標各一筆；`youtube_token.json`：YouTube 授權（請勿外流）；`web_token`：網頁操作權杖（請勿外流）；`actions.jsonl`：網頁操作紀錄；`history.jsonl`：錄製紀錄；`twrec.log`：執行紀錄；`recordings/<頻道>/streamlink.log`：streamlink 輸出
 
 ## 注意

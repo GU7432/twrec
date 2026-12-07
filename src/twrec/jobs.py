@@ -484,7 +484,7 @@ def remux(src: Path, lock: int | None = None) -> Path:
 
 def needs_remux(cfg: Config, job: dict) -> bool:
     # upload_ts: the user chose to upload the .ts itself (`twrec resolve --upload-ts`)
-    return (cfg.remux_mp4 and job.get("file", "").endswith(".ts") and not job.get("upload_ts")
+    return (cfg.remux_mp4 and job.get("file", "").endswith((".ts", ".flv")) and not job.get("upload_ts")
             and job.get("status") != "attention")
 
 
@@ -494,7 +494,7 @@ def set_attention(path: Path, job: dict, reason: str) -> None:
     for key in ("remux_to", "remux_skipped", "interrupted"):
         job.pop(key, None)
     write_json(path, job)
-    log.error("%s needs attention: the mp4 remux failed, so the .ts is kept and not uploaded "
+    log.error("%s needs attention: the mp4 remux failed, so the recording is kept as it is and not uploaded "
               "(see `twrec resolve`): %s", job["file"], job["error"])
 
 

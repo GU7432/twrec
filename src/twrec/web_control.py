@@ -262,7 +262,7 @@ class WebControl:
         if isinstance(raw, str):
             raw = raw.split()
         if not isinstance(raw, list) or not raw or len(raw) > 50 or not all(isinstance(x, str) for x in raw):
-            return 400, {"ok": False, "message": "Provide one or more channel logins or Twitch URLs"}
+            return 400, {"ok": False, "message": "Provide one or more channel logins, Twitch URLs or Douyin rooms (douyin:<room number> or URL)"}
         off_raw = data.get("off") or []
         if not isinstance(off_raw, list) or not all(isinstance(x, str) and x in SWITCHES for x in off_raw):
             return 400, {"ok": False, "message": f"Invalid switch in off (allowed: {', '.join(SWITCHES)})"}

@@ -9,6 +9,7 @@ import tomllib
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from . import douyin
 from .util import try_lock, unlock, write_text_atomic
 
 
@@ -21,7 +22,7 @@ check_interval = 30          # how often to check who is live (seconds)
 timezone = ""                # IANA time zone for {date} and file names, e.g. "Asia/Taipei"; empty = system local time
 output_dir = "recordings"    # where recordings are stored
 channels_file = "channels.txt"
-quality = "best"             # streamlink quality, e.g. "best" / "1080p60,best"
+quality = "best"             # streamlink quality for Twitch, e.g. "best" / "1080p60,best" (Douyin: see [douyin])
 segment = ""                 # segment length, e.g. "2h", "90m"; empty = no segmenting
 segment_overlap = 15         # seconds consecutive segments overlap (next one starts early so nothing is lost)
 reconnect_window = "30m"     # a recording starting within this long after the channel's previous one ended joins the
@@ -39,14 +40,23 @@ keep_hours = 72              # hours to keep local files after their last upload
 [twitch]
 auth_token = ""              # optional: auth-token cookie from your browser (sub/Turbo accounts skip ads)
 
+[douyin]
+# Douyin (抖音) rooms are listed in channels.txt as douyin:<room number> or https://live.douyin.com/<room number>
+check_interval = 60          # how often to check each Douyin room (seconds; each room is one page request)
+quality = "best"             # "best" = the highest resolution, then bitrate; or Douyin's names in order of
+                             # preference, e.g. "origin,uhd,hd" (names: origin uhd hd sd ld md)
+min_height = 0               # e.g. 1080: if the best stream is lower, read the room page again (up to 3 times,
+                             # as each lists different streams) before recording what there is; 0 = no minimum
+
 [ia]
 enabled = true
 # Get keys at https://archive.org/account/s3.php
 # or set the IA_ACCESS_KEY / IA_SECRET_KEY environment variables instead
 access_key = ""
 secret_key = ""
-# Naming templates. Variables: {login} channel login, {name} display name,
-#   {date} stream start date (local time), {stream_id}, {title} stream title at start
+# Naming templates. Variables: {login} channel login (douyin-<room number> for Douyin), {name} display name,
+#   {date} stream start date (local time), {stream_id}, {title} stream title at start,
+#   {platform} Twitch or Douyin
 identifier = "{login}-{date}"            # same streamer + same day go into one item
 filename = "{login}-{date}"              # -p1, -p2, ... appended when there are several files
 title = "{login} VOD - {date}"
@@ -69,8 +79,8 @@ token_file = "youtube_token.json"        # written by `twrec auth youtube`; keep
 # Templates: the [ia] variables, plus {part} (part number) and {part_suffix} (" p2" etc.,
 # empty for a file without a part number). Titles are cut to 100 characters; < and > are removed
 title = "{name} {date}{part_suffix} | {title}"
-description = "Twitch stream by {name} on {date}\\n{title}"
-tags = ["{login}", "Twitch", "VOD"]
+description = "{platform} stream by {name} on {date}\\n{title}"
+tags = ["{login}", "{platform}", "VOD"]
 category_id = "20"           # 20 = Gaming, 22 = People & Blogs, 24 = Entertainment
 privacy = "private"          # private / unlisted / public
 made_for_kids = false
@@ -110,10 +120,14 @@ def parse_duration(s, what: str = "segment length") -> int:
     return h * 3600 + mi * 60 + se
 
 
+def platform_label(login: str) -> str:
+    return "Douyin" if douyin.is_douyin(login) else "Twitch"
+
+
 def name_vars(job: dict) -> dict:
     return {"login": job["login"], "name": job.get("name") or job["login"],
             "date": job["date"], "stream_id": job.get("stream_id", ""),
-            "title": job.get("stream_title", "")}
+            "title": job.get("stream_title", ""), "platform": platform_label(job["login"])}
 
 
 def part_vars(job: dict) -> dict:
@@ -156,6 +170,12 @@ class Config:
         self.streamlink_args = list(d.get("streamlink_args", []))
         self.stop_timeout = max(0, int(d.get("stop_timeout", 30)))
         self.auth_token = tw.get("auth_token", "") or None
+        dy = d.get("douyin", {})
+        self.douyin_interval = max(10, int(dy.get("check_interval", 60)))
+        self.douyin_quality = [q.strip().lower() for q in str(dy.get("quality", "best")).split(",") if q.strip()]
+        if not self.douyin_quality:
+            self.douyin_quality = ["best"]
+        self.douyin_min_height = max(0, int(dy.get("min_height", 0)))
         self.upload = bool(d.get("upload", True))  # master switch
         self.ia_enabled = bool(ia.get("enabled", True))
         self.ia_access = ia.get("access_key") or os.environ.get("IA_ACCESS_KEY", "")
@@ -185,8 +205,8 @@ class Config:
         self.yt_client_secret = yt.get("client_secret") or os.environ.get("YT_CLIENT_SECRET", "")
         self.yt_token_file = self.base / yt.get("token_file", "youtube_token.json")
         self.yt_title = yt.get("title", "{name} {date}{part_suffix} | {title}")
-        self.yt_description = yt.get("description", "Twitch stream by {name} on {date}\n{title}")
-        self.yt_tags = list(yt.get("tags", ["{login}", "Twitch", "VOD"]))
+        self.yt_description = yt.get("description", "{platform} stream by {name} on {date}\n{title}")
+        self.yt_tags = list(yt.get("tags", ["{login}", "{platform}", "VOD"]))
         self.yt_category = str(yt.get("category_id", "20"))
         self.yt_privacy = str(yt.get("privacy", "private")).lower()
         if self.yt_privacy not in YT_PRIVACY:
@@ -260,6 +280,12 @@ LOGIN_RE = re.compile(r"(?:twitch\.tv/)?([A-Za-z0-9_]{1,25})/?$")
 
 
 def parse_login(s: str) -> str | None:
+    """A channel as written in channels.txt or given on the command line -> its key: the Twitch login
+    (lowercase), or douyin-<room number> for a Douyin room."""
+    if dy := douyin.parse_channel(s):
+        return dy
+    if "douyin.com" in s.lower():
+        return None  # a Douyin URL that is not a room's: not a Twitch login either
     m = LOGIN_RE.search(s.strip())
     return m.group(1).lower() if m else None
 

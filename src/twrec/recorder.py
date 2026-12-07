@@ -17,7 +17,7 @@ from pathlib import Path
 
 import requests
 
-from . import youtube
+from . import douyin, youtube
 from .config import TARGET_LABELS, Config, read_channel_opts
 from .jobs import finalize_job, job_identifier, list_jobs, lock_path, remux_only, reset_interrupted
 from .stopping import Keys, describe_leftover, leftover_processes
@@ -128,13 +128,14 @@ class Segment:
     """One streamlink process = one file."""
 
     def __init__(self, cfg: Config, login: str, stream: dict, token: str | None,
-                 duration: int, item: dict | None = None):
-        self.cfg, self.login = cfg, login
+                 duration: int, item: dict | None = None, source: dict | None = None):
+        """source: for a Douyin room, the stream to record (douyin.Douyin.pick)."""
+        self.cfg, self.login, self.source = cfg, login, source
         now = datetime.now().astimezone(cfg.tz)
         folder = cfg.output_dir / login
         folder.mkdir(parents=True, exist_ok=True)
         stem = f"rec_{login}_{now:%Y%m%d_%H%M%S_%f}"
-        self.file = folder / f"{stem}.ts"
+        self.file = folder / f"{stem}{'.flv' if source else '.ts'}"  # Douyin sends FLV, Twitch MPEG-TS
         self.job_path = folder / f"{stem}.job.json"
         self.log = None
         self.stopped = False
@@ -173,16 +174,25 @@ class Segment:
         }
         if item:
             self.job["item"] = item["identifier"]
+        if self.source:
+            self.job["quality"] = douyin.describe(self.source)
         write_json(self.job_path, self.job)
 
         cmd = [streamlink_bin(), "--stream-segment-threads", "3", "--retry-open", "3",
                "--force", "--output", str(self.file)]
-        if token:
+        if token and not self.source:
             cmd += ["--twitch-api-header", f"Authorization=OAuth {token}"]
         if duration:
             cmd += ["--stream-segmented-duration", f"{duration}s"]
-        cmd += cfg.streamlink_args
-        cmd += [f"https://www.twitch.tv/{login}", cfg.quality]
+        if self.source:
+            # The stream's own URL, as picked: streamlink's Douyin plugin would pick by name, from fewer streams
+            for k, v in douyin.HEADERS.items():
+                cmd += ["--http-header", f"{k}={v}"]
+            cmd += cfg.streamlink_args
+            cmd += [f"httpstream://{self.source['url']}", "best"]
+        else:
+            cmd += cfg.streamlink_args
+            cmd += [f"https://www.twitch.tv/{login}", cfg.quality]
 
         self.log = open(folder / "streamlink.log", "ab")
         self.log.write(f"\n=== {now.isoformat()} {self.file.name} ===\n".encode())
@@ -264,7 +274,11 @@ class Session(threading.Thread):
 
     def _new_segment(self, stream: dict) -> Segment:
         dur = self.cfg.segment + self.cfg.overlap if self.cfg.segment else 0
-        seg = Segment(self.cfg, self.login, stream, self.w.twitch.auth_token, dur, self.item)
+        source = None
+        if douyin.is_douyin(self.login):
+            source = self.w.douyin.pick(self.login, stream)
+            log.info("[%s] Recording stream %s", self.login, douyin.describe(source))
+        seg = Segment(self.cfg, self.login, stream, self.w.twitch.auth_token, dur, self.item, source)
         self.active.append(seg)  # first of all: streamlink is running now, so _abort must know about it
         if self.stop_ev.is_set():  # stop arrived while streamlink was starting
             seg.stop()
@@ -322,7 +336,13 @@ class Session(threading.Thread):
             # Segment time is up: make sure the stream is still live, then start the next segment;
             # the old one records for another `overlap` seconds
             try:
-                fresh = self.w.twitch.check([self.login]).get(self.login)
+                if douyin.is_douyin(self.login):
+                    live = self.w.douyin.check([self.login], force=True)
+                    if self.login not in live:
+                        raise RuntimeError("the room page could not be read")
+                else:
+                    live = self.w.twitch.check([self.login])
+                fresh = live.get(self.login)
             except Exception as e:
                 log.warning("[%s] Live check before new segment failed (%s); starting it anyway", self.login, e)
                 fresh = stream
@@ -355,6 +375,7 @@ class Watcher:
     def __init__(self, cfg: Config, upload: bool, skip=()):
         self.cfg = cfg
         self.twitch = Twitch(cfg.auth_token)
+        self.douyin = douyin.Douyin(cfg.douyin_interval, cfg.douyin_quality, cfg.douyin_min_height)
         # The run's own switches (run --no-upload / --no-<target>): files wait for what is off, as with
         # the config's master switch, instead of being finished without it
         self.run_targets = [t for t in cfg.targets if t not in skip]
@@ -446,21 +467,37 @@ class Watcher:
                 del self.recs[rec.login]
             if not rec.ok:  # nothing recorded: cool down to avoid a restart loop
                 self.cooldown[rec.login] = time.time() + 120
+        self.douyin.expire(rec.login)
         self.wake_ev.set()  # re-check right away and resume recording if still live
 
     def check(self) -> None:
+        """Twitch channels are checked in batches, Douyin rooms one by one (each at most every [douyin]
+        check_interval). A channel that cannot be checked keeps its last state."""
         channels = self.cfg.channels()
         if not channels:
             self.live = {}
             return
+        live: dict[str, dict | None] = {}
+        dy = [l for l in channels if douyin.is_douyin(l)]
+        tw = [l for l in channels if not douyin.is_douyin(l)]
         try:
-            live = self.twitch.check(channels)
+            if tw:
+                live.update(self.twitch.check(tw))
         except Stopped:
             return
         except Exception as e:
             log.warning("Live check failed: %s", e)
+        try:
+            if dy:
+                live.update(self.douyin.check(dy))
+        except Stopped:
             return
+        # A channel that could not be checked keeps its last state, but nothing is started for it
+        known = set(live)
+        live = {l: live[l] if l in known else self.live.get(l) for l in channels}
         for login, stream in live.items():
+            if login not in known:
+                continue
             was = self.live.get(login)
             if stream and not was:
                 log.info("[%s] Went live: %s", login, stream["title"])
@@ -469,7 +506,7 @@ class Watcher:
         self.live = live
         with self.lock:
             for login, stream in live.items():
-                if not stream or login in self.recs or self.stop_ev.is_set():
+                if not stream or login not in known or login in self.recs or self.stop_ev.is_set():
                     continue
                 if time.time() < self.cooldown.get(login, 0):
                     continue

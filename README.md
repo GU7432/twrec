@@ -2,9 +2,9 @@
 
 English | [繁體中文](README_zh.md)
 
-Watch Twitch channels, record them when they go live, and upload the recordings to the Internet Archive and/or YouTube automatically. Pure CLI, written in Python (`src/twrec/`).
+Watch Twitch channels and [Douyin](#douyin) live rooms, record them when they go live, and upload the recordings to the Internet Archive and/or YouTube automatically. Pure CLI, written in Python (`src/twrec/`).
 
-- Live detection: batched Twitch GQL queries (approach taken from [biliup](https://github.com/biliup/biliup)), up to 30 channels per request
+- Live detection: batched Twitch GQL queries (approach taken from [biliup](https://github.com/biliup/biliup)), up to 30 channels per request; Douyin room pages, one at a time
 - Recording: streamlink (with built-in Twitch ad filtering), optional segmenting
 - Upload: talks to the IA S3 API and the YouTube Data API directly; each [upload target](#upload-targets-and-youtube) is tracked separately, failures retry with exponential backoff, and files not uploaded yet are picked up again after a restart (YouTube resumes where it left off; an interrupted IA upload starts over, as IA cannot resume one)
 - Dependencies: `streamlink`; `ffmpeg` with `ffprobe` unless `remux_mp4 = false` (lossless remux to mp4 after recording, also for channels with uploads off; the `.ts` is only deleted once the mp4 is known to be complete, otherwise it [needs attention](#when-a-remux-fails))
@@ -37,6 +37,28 @@ uv run twrec web-token [--rotate]    # show or rotate the web control token
 ```
 
 To keep it running, use tmux or a systemd user service running `uv run --project /path/to/twrec twrec -c /path/to/config.toml run` (see [Stopping](#stopping) for the settings that let it stop cleanly).
+
+## Douyin
+
+Douyin (抖音) live rooms can be recorded next to Twitch channels. Write a room as `douyin:<room number>` or its URL; it is stored as `douyin-<room number>`, which is also its `{login}` in file and item names (`{name}` is the streamer's nickname, `{platform}` is `Douyin`):
+
+```sh
+uv run twrec add douyin:555976133980 https://live.douyin.com/123456789
+uv run twrec check douyin:555976133980   # live?  ● douyin-555976133980  live  7u: 听歌  (best stream: origin 1080p 6.1 Mbps h264)
+```
+
+```toml
+[douyin]
+check_interval = 60   # each room is one page request: checked at most this often (seconds)
+quality = "best"      # the highest resolution, then bitrate; or names in order, e.g. "origin,uhd,hd"
+min_height = 0        # e.g. 1080: if the best stream is lower, read the room page again before recording
+```
+
+- Live checks read each room's page (`live.douyin.com/<room number>`), as streamlink's Douyin plugin does; no account or signed API calls are needed. A room whose stream has ended, but which Douyin still reports as live with a replay stream, counts as offline (as in biliup)
+- The page lists every quality with its real resolution and bitrate (origin, uhd, hd, sd, ld, md). Which ones it lists varies between requests, and names do not always match their resolution (`origin` was seen pointing to 720p), so `best` goes by resolution and bitrate, and a recording reads up to 3 pages before picking its stream. The picked stream is logged and kept in the job as `quality`. A stream better than what the streamer sends cannot be had
+- Douyin sends FLV: recordings are `.flv`, remuxed to mp4 like `.ts` files (H.264 + AAC; tested at 1080p30, keyframes every 2s, so [splitting for YouTube](#files-too-long-for-one-video) works the same)
+- Douyin may block requests from outside mainland China or after many requests; a room that cannot be read is logged and keeps its last state, and the other channels are not affected
+- Only room URLs work, not user pages or `v.douyin.com` short links
 
 ## Upload switches
 
@@ -199,8 +221,8 @@ enabled = true
 client_id = "….apps.googleusercontent.com"
 client_secret = "…"
 title = "{name} {date}{part_suffix} | {title}"   # cut to 100 characters
-description = "Twitch stream by {name} on {date}\n{title}"
-tags = ["{login}", "Twitch", "VOD"]
+description = "{platform} stream by {name} on {date}\n{title}"   # {platform}: Twitch or Douyin
+tags = ["{login}", "{platform}", "VOD"]
 category_id = "20"           # 20 = Gaming
 privacy = "private"          # private / unlisted / public
 made_for_kids = false
@@ -336,8 +358,8 @@ ia upload <streamer>-<YYYY-MM-DD> <file.mp4> \
 
 ## Other files
 
-- `channels.txt`: channel list, one per line (login or URL), optionally followed by the switches that are off (`no-upload`, `no-ia`, `no-youtube`); `#` starts a comment
-- `recordings/<channel>/`: files being recorded are named `rec_*.ts` and renamed when finished; the adjacent `*.job.json` tracks upload state
+- `channels.txt`: channel list, one per line (Twitch login or URL, or `douyin:<room number>` / Douyin room URL), optionally followed by the switches that are off (`no-upload`, `no-ia`, `no-youtube`); `#` starts a comment
+- `recordings/<channel>/`: files being recorded are named `rec_*.ts` (`rec_*.flv` for Douyin) and renamed when finished; the adjacent `*.job.json` tracks upload state
 - `uploaded.jsonl`: upload log, one entry per file and target; `youtube_token.json`: YouTube authorization (private); `web_token`: web control token (private); `actions.jsonl`: web control activity log; `history.jsonl`: recording history; `twrec.log`: run log; `recordings/<channel>/streamlink.log`: streamlink output
 
 ## Notes
