@@ -17,7 +17,7 @@ from pathlib import Path
 
 import requests
 
-from . import douyin, youtube
+from . import douyin, flv, youtube
 from .config import TARGET_LABELS, Config, read_channel_opts
 from .jobs import finalize_job, job_identifier, list_jobs, lock_path, remux_only, reset_interrupted
 from .stopping import Keys, describe_leftover, leftover_processes
@@ -110,6 +110,8 @@ def streamlink_bin() -> str:
 
 
 _items_lock = threading.Lock()
+RECONNECT_PAUSE = 5  # seconds between attempts that recorded nothing
+RECONNECT_TRIES = 3  # a Douyin room whose stream cannot be recorded this many times in a row is left to the next check
 
 
 def update_items(cfg: Config, fn=None) -> dict:
@@ -125,7 +127,8 @@ def update_items(cfg: Config, fn=None) -> dict:
 
 
 class Segment:
-    """One streamlink process = one file."""
+    """One streamlink process = one file. (Douyin: see Piece.)"""
+    min_size = 64 * 1024  # a smaller file is what is left of a failed start, and is discarded
 
     def __init__(self, cfg: Config, login: str, stream: dict, token: str | None,
                  duration: int, item: dict | None = None, source: dict | None = None):
@@ -158,7 +161,11 @@ class Segment:
     def _start(self, now: datetime, stream: dict, token: str | None, duration: int,
                item: dict | None) -> None:
         """Write the job and start streamlink."""
-        cfg, login, folder = self.cfg, self.login, self.file.parent
+        self._write_job(now, stream, item)
+        self._launch(now, token, duration)
+
+    def _write_job(self, now: datetime, stream: dict, item: dict | None) -> None:
+        cfg, login = self.cfg, self.login
         started = parse_time(stream["created_at"]) if stream["created_at"] else now
         self.job = {
             "status": "recording",
@@ -178,21 +185,16 @@ class Segment:
             self.job["quality"] = douyin.describe(self.source)
         write_json(self.job_path, self.job)
 
+    def _launch(self, now: datetime, token: str | None, duration: int) -> None:
+        cfg, login, folder = self.cfg, self.login, self.file.parent
         cmd = [streamlink_bin(), "--stream-segment-threads", "3", "--retry-open", "3",
                "--force", "--output", str(self.file)]
-        if token and not self.source:
+        if token:
             cmd += ["--twitch-api-header", f"Authorization=OAuth {token}"]
         if duration:
             cmd += ["--stream-segmented-duration", f"{duration}s"]
-        if self.source:
-            # The stream's own URL, as picked: streamlink's Douyin plugin would pick by name, from fewer streams
-            for k, v in douyin.HEADERS.items():
-                cmd += ["--http-header", f"{k}={v}"]
-            cmd += cfg.streamlink_args
-            cmd += [f"httpstream://{self.source['url']}", "best"]
-        else:
-            cmd += cfg.streamlink_args
-            cmd += [f"https://www.twitch.tv/{login}", cfg.quality]
+        cmd += cfg.streamlink_args
+        cmd += [f"https://www.twitch.tv/{login}", cfg.quality]
 
         self.log = open(folder / "streamlink.log", "ab")
         self.log.write(f"\n=== {now.isoformat()} {self.file.name} ===\n".encode())
@@ -220,9 +222,12 @@ class Segment:
         """Wait for the process to exit and finalize the file. Returns whether a valid file was produced."""
         self.proc.wait()
         self.log.close()
+        return self._finalize()
+
+    def _finalize(self) -> bool:
         try:
             size = self.file.stat().st_size if self.file.exists() else 0
-            if size < 64 * 1024:
+            if size < self.min_size:
                 log.warning("[%s] Segment ended but file is too small (%s), discarding; see %s", self.login,
                             human(size), self.cfg.output_dir / self.login / "streamlink.log")
                 self.file.unlink(missing_ok=True)
@@ -243,9 +248,136 @@ class Segment:
             unlock(self.lock)
 
 
+class Piece(Segment):
+    """One file of a Douyin recording: the part of its DouyinFeed between two cuts. twrec writes it
+    (out), not streamlink; proc, stop() and running() are about the feed's streamlink, so that stopping
+    works as for a Segment."""
+
+    def __init__(self, cfg: Config, login: str, stream: dict, item: dict | None, feed: DouyinFeed,
+                 first: bool = True):
+        """first: the first file of its feed. The others start where the one before ended, so they
+        are kept however small they are (a stream that ended right after a cut)."""
+        self.feed = feed
+        if not first:
+            self.min_size = 1
+        self.out = None
+        self.closed = threading.Event()  # set once nothing more is written to it
+        super().__init__(cfg, login, stream, None, 0, item, feed.source)
+
+    def _launch(self, now: datetime, token: str | None, duration: int) -> None:
+        self.out = open(self.file, "wb")
+        self.started = time.time()
+
+    @property
+    def proc(self) -> subprocess.Popen:
+        return self.feed.proc
+
+    def running(self) -> bool:
+        return not self.closed.is_set()
+
+    def stop(self) -> None:
+        self.feed.stop()
+
+    def close(self) -> None:
+        """Called by the feed once the file is complete."""
+        try:
+            self.out.close()
+        except OSError as e:  # e.g. the disk is full: the file has what could be written
+            log.error("[%s] Failed to write %s: %s", self.login, self.file.name, e)
+        self.closed.set()
+
+    def finish(self) -> bool:
+        self.closed.wait()
+        return self._finalize()
+
+
+class DouyinFeed:
+    """One streamlink connection to a Douyin stream. streamlink cannot cut an FLV stream into files, so
+    it writes to a pipe, and flv.split cuts it at keyframes into Pieces: every frame goes into exactly
+    one file, and consecutive files follow each other without a gap."""
+
+    def __init__(self, session: Session, stream: dict, source: dict):
+        self.session, self.cfg, self.login = session, session.cfg, session.login
+        self.stream, self.source = stream, source
+        self._stop_lock = threading.Lock()
+        self.stopped = False
+        folder = self.cfg.output_dir / self.login
+        folder.mkdir(parents=True, exist_ok=True)
+        cmd = [streamlink_bin(), "--retry-open", "3", "--stdout"]
+        # The stream's own URL, as picked: streamlink's Douyin plugin would pick by name, from fewer streams
+        for k, v in douyin.HEADERS.items():
+            cmd += ["--http-header", f"{k}={v}"]
+        cmd += self.cfg.streamlink_args
+        cmd += [f"httpstream://{source['url']}", "best"]
+        self.log = open(folder / "streamlink.log", "ab")
+        try:
+            self.log.write(f"\n=== {datetime.now().astimezone(self.cfg.tz).isoformat()} "
+                           f"{douyin.describe(source)} ===\n".encode())
+            self.log.flush()
+            # Separate session, as for a Segment. If twrec dies, streamlink stops at its next write
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                         stderr=self.log, start_new_session=True)
+        except Exception:
+            self.log.close()
+            raise
+        try:
+            first = session._new_piece(stream, self)
+        except Exception:
+            self.proc.kill()
+            self.proc.wait()
+            self.proc.stdout.close()
+            self.log.close()
+            raise
+        self.thread = threading.Thread(target=self._read, args=(first,), daemon=True, name=f"flv-{self.login}")
+        self.thread.start()
+
+    def running(self) -> bool:
+        return self.thread.is_alive()
+
+    def stop(self) -> None:
+        """One SIGINT, as Segment.stop: streamlink closes its output, which ends the last file."""
+        with self._stop_lock:
+            if not self.stopped and self.proc.poll() is None:
+                self.stopped = True
+                self.proc.send_signal(signal.SIGINT)
+
+    def join(self) -> None:
+        self.thread.join()
+
+    def _read(self, piece: Piece) -> None:
+        current = piece
+
+        def rotate():
+            nonlocal current
+            try:
+                new = self.session._new_piece(self.session._fresh(self.stream), self, first=False)
+            except Exception:
+                log.exception("[%s] Could not start the next file; %s goes on", self.login, current.file.name)
+                return None
+            self.session._hand_off(current)
+            current = new
+            return new.out
+
+        try:
+            flv.split(self.proc.stdout, current.out, self.cfg.segment * 1000, rotate)
+        except Exception:  # e.g. the disk is full: stop, and keep what was written
+            log.exception("[%s] Recording failed; stopping it", self.login)
+            self.stop()
+            with suppress(OSError):
+                while self.proc.stdout.read(1 << 16):
+                    pass
+        finally:
+            with suppress(OSError):
+                self.proc.stdout.close()
+            self.proc.wait()
+            self.log.close()
+            current.close()  # only now: once it is closed, streamlink is gone too
+
+
 class Session(threading.Thread):
     """Continuous recording of one channel. When segmenting, the next segment is started when time is
-    up, and the old one keeps recording for `overlap` more seconds before ending on its own."""
+    up, and the old one keeps recording for `overlap` more seconds before ending on its own.
+    Douyin is different: one streamlink connection, cut into files by twrec (DouyinFeed)."""
 
     def __init__(self, watcher: Watcher, login: str, stream: dict):
         super().__init__(daemon=True, name=f"rec-{login}")
@@ -274,11 +406,17 @@ class Session(threading.Thread):
 
     def _new_segment(self, stream: dict) -> Segment:
         dur = self.cfg.segment + self.cfg.overlap if self.cfg.segment else 0
-        source = None
-        if douyin.is_douyin(self.login):
-            source = self.w.douyin.pick(self.login, stream)
-            log.info("[%s] Recording stream %s", self.login, douyin.describe(source))
-        seg = Segment(self.cfg, self.login, stream, self.w.twitch.auth_token, dur, self.item, source)
+        seg = Segment(self.cfg, self.login, stream, self.w.twitch.auth_token, dur, self.item)
+        self._add_file(seg)
+        return seg
+
+    def _new_piece(self, stream: dict, feed: DouyinFeed, first: bool = True) -> Piece:
+        """The next file of a Douyin recording (called by its feed)."""
+        piece = Piece(self.cfg, self.login, stream, self.item, feed, first)
+        self._add_file(piece)
+        return piece
+
+    def _add_file(self, seg: Segment) -> None:
         self.active.append(seg)  # first of all: streamlink is running now, so _abort must know about it
         if self.stop_ev.is_set():  # stop arrived while streamlink was starting
             seg.stop()
@@ -286,13 +424,28 @@ class Session(threading.Thread):
         if self.item is None:
             self.item = {"identifier": job_identifier(self.cfg, seg.job), "date": seg.job["date"]}
         self._touch()
-        return seg
 
-    def _finish(self, seg: Segment) -> None:
+    def _fresh(self, stream: dict) -> dict:
+        """The stream as the watcher last saw it (for the title of the next file), without a request:
+        a Douyin feed calls this while it must keep reading."""
+        fresh = (getattr(self.w, "live", None) or {}).get(self.login)
+        return fresh if isinstance(fresh, dict) else stream
+
+    def _hand_off(self, piece: Piece) -> None:
+        """A Douyin file is complete: close it and finalize it in the background."""
+        piece.close()
+        t = threading.Thread(target=self._finish, args=(piece,), daemon=True)
+        t.start()
+        self.finishers.append(t)  # only once started: _abort joins these
+
+    def _finish(self, seg: Segment) -> bool:
         try:
-            self.ok |= seg.finish()
+            done = seg.finish()
+            self.ok |= done
+            return done
         except Exception:
             log.exception("[%s] Failed to finalize file", self.login)
+            return False
         finally:
             if seg in self.active:
                 self.active.remove(seg)
@@ -317,32 +470,70 @@ class Session(threading.Thread):
         for s in list(self.active):  # the ones no finisher took care of
             self._finish(s)
 
+    def _wait(self, running, pause=None) -> None:
+        """Wait while running() and not stopped, and keep items.json's time of this channel fresh.
+        pause(1) waits for up to a second (default: for a stop)."""
+        touched = time.time()
+        while running() and not self.stop_ev.is_set():
+            (pause or self.stop_ev.wait)(1)
+            if time.time() - touched >= 60:  # so a crash mid-recording still counts as recent
+                self._touch()
+                touched = time.time()
+
+    def _run_douyin(self) -> None:
+        """One streamlink connection, cut into files as it goes (DouyinFeed). If the connection ends while
+        the room is still live, connect again right away: the watcher would only notice at its next check."""
+        stream, failures = self.stream, 0
+        while True:
+            source = self.w.douyin.pick(self.login, stream)
+            log.info("[%s] Recording stream %s", self.login, douyin.describe(source))
+            feed = DouyinFeed(self, stream, source)
+            if self.stop_ev.is_set():
+                feed.stop()
+            self._wait(feed.running, feed.thread.join)  # a stop reaches the feed through its files
+            if self.stop_ev.is_set():
+                feed.stop()
+            feed.join()
+            last = self.current
+            got = self._finish(last) if last in self.active else False
+            if self.stop_ev.is_set():
+                break
+            failures = 0 if got else failures + 1
+            if failures >= RECONNECT_TRIES:
+                log.warning("[%s] %d connections in a row recorded nothing; leaving it to the next check",
+                            self.login, failures)
+                break
+            try:
+                fresh = self.w.douyin.check([self.login], force=True).get(self.login)
+            except Exception as e:
+                log.warning("[%s] Live check after the connection ended failed: %s", self.login, e)
+                fresh = None
+            if not fresh or self.stop_ev.is_set():
+                break  # ended (or unknown: the watcher checks again)
+            log.info("[%s] Connection ended while the room is still live; connecting again", self.login)
+            stream = fresh
+            if failures:
+                self.stop_ev.wait(RECONNECT_PAUSE)
+        for t in self.finishers:
+            t.join()
+
     def _run(self) -> None:
         stream = self.stream
         if self.stop_ev.is_set():
             return
         log.info("[%s] Recording started: %s", self.login, stream["title"])
+        if douyin.is_douyin(self.login):
+            return self._run_douyin()
         seg = self._new_segment(stream)
         while True:
             deadline = seg.started + self.cfg.segment if self.cfg.segment else float("inf")
-            touched = time.time()
-            while seg.running() and not self.stop_ev.is_set() and time.time() < deadline:
-                self.stop_ev.wait(1)
-                if time.time() - touched >= 60:  # so a crash mid-recording still counts as recent
-                    self._touch()
-                    touched = time.time()
+            self._wait(lambda: seg.running() and time.time() < deadline)
             if self.stop_ev.is_set() or not seg.running():
                 break  # stopped, or stream ended/disconnected (the watcher re-checks and resumes recording)
             # Segment time is up: make sure the stream is still live, then start the next segment;
             # the old one records for another `overlap` seconds
             try:
-                if douyin.is_douyin(self.login):
-                    live = self.w.douyin.check([self.login], force=True)
-                    if self.login not in live:
-                        raise RuntimeError("the room page could not be read")
-                else:
-                    live = self.w.twitch.check([self.login])
-                fresh = live.get(self.login)
+                fresh = self.w.twitch.check([self.login]).get(self.login)
             except Exception as e:
                 log.warning("[%s] Live check before new segment failed (%s); starting it anyway", self.login, e)
                 fresh = stream

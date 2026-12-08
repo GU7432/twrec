@@ -2,12 +2,16 @@
 
 import json
 import sys
+import time
+from types import SimpleNamespace
 
 import pytest
 import requests
-from test_recording import segments  # noqa: F401  (fixture)
+from conftest import flv_frames, load, make_flv
+from test_flv import frames_of
 
 import twrec.config
+import twrec.flv
 import twrec.douyin as dy
 import twrec.jobs
 import twrec.recorder
@@ -272,25 +276,146 @@ def test_watcher_keeps_going_when_twitch_fails(make_cfg, monkeypatch, pages):
 
 # ───────────────────────── Recording ─────────────────────────
 
-def test_segment_records_the_picked_stream(make_cfg, monkeypatch, tmp_path):
-    script = tmp_path / "streamlink"
-    script.write_text(f"#!{sys.executable}\n")
+# A fake streamlink: writes feed<N>.flv (the Nth connection) to stdout, then ends, or with
+# feed<N>.wait, waits for SIGINT first. Its arguments go to args<N>.json
+FAKE_STREAMLINK = f"""#!{sys.executable}
+import json, signal, sys, time
+from pathlib import Path
+here = Path(__file__).parent
+n = len(list(here.glob("args*.json"))) + 1
+(here / f"args{{n}}.json").write_text(json.dumps(sys.argv[1:]))
+signal.signal(signal.SIGINT, lambda *a: sys.exit(0))
+feed = here / f"feed{{n}}.flv"
+if feed.exists():
+    sys.stdout.buffer.write(feed.read_bytes())
+    sys.stdout.buffer.flush()
+    (here / f"feed{{n}}.sent").touch()  # all of it is in the pipe now
+if (here / f"feed{{n}}.wait").exists():
+    time.sleep(60)
+"""
+
+
+@pytest.fixture
+def feeds(monkeypatch, tmp_path):
+    """What each streamlink connection sends: feeds.add(data, wait=False). feeds.args(n): its arguments."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    script = bin_dir / "streamlink"
+    script.write_text(FAKE_STREAMLINK)
     script.chmod(0o755)
     monkeypatch.setattr(twrec.recorder, "streamlink_bin", lambda: str(script))
-    cfg = make_cfg()
+    added = []
+
+    def add(data: bytes, wait: bool = False) -> None:
+        added.append(data)
+        (bin_dir / f"feed{len(added)}.flv").write_bytes(data)
+        if wait:
+            (bin_dir / f"feed{len(added)}.wait").touch()
+
+    return SimpleNamespace(add=add, args=lambda n: json.loads((bin_dir / f"args{n}.json").read_text()),
+                           sent=lambda n: (bin_dir / f"feed{n}.sent").exists(),
+                           count=lambda: len(list(bin_dir.glob("args*.json"))))
+
+
+def douyin_session(cfg, live):
+    """A Session for douyin-1. live(): what a forced check of the room says (a stream or None)."""
     stream = {**dy.parse_page(page()), "game": "", "created_at": ""}
-    source = stream["candidates"][0]
-    seg = twrec.recorder.Segment(cfg, "douyin-1", stream, "twitch-token", 0, None, source)
-    try:
-        args = seg.proc.args
-        assert seg.file.suffix == ".flv"
-        assert args[-2:] == [f"httpstream://{source['url']}", "best"]
-        assert "--twitch-api-header" not in args
-        assert f"Referer={dy.LIVE_URL}" in args
-        assert seg.job["quality"] == "origin 1080p 6.1 Mbps h264"
-        assert seg.job["name"] == "7u" and seg.job["stream_id"] == "7716685530183764790"
-    finally:
-        assert seg.finish() is False  # the script wrote nothing
+    calls = []
+
+    class FakeDouyin:
+        def check(self, logins, force=False):
+            calls.append(("check", force))
+            return {login: live() for login in logins}
+
+        def pick(self, login, s):
+            calls.append(("pick", login))
+            return s["candidates"][0]
+
+    w = SimpleNamespace(cfg=cfg, _rec_done=lambda s: None, twitch=SimpleNamespace(auth_token="t"), douyin=FakeDouyin())
+    return twrec.recorder.Session(w, "douyin-1", stream), calls
+
+
+def recorded(cfg) -> list[dict]:
+    """The jobs of douyin-1, in part order, each with the frames of its file."""
+    folder = cfg.output_dir / "douyin-1"
+    jobs = [load(p) for p in folder.glob("*.job.json")]
+    jobs.sort(key=lambda j: j["part"])
+    for j in jobs:
+        j["frames"] = frames_of((folder / j["file"]).read_bytes())
+    return jobs
+
+
+def test_a_douyin_recording_is_one_connection_cut_at_keyframes(make_cfg, feeds):
+    cfg = make_cfg('remux_mp4 = false\nsegment = "4s"')
+    frames = flv_frames(10)
+    feeds.add(make_flv(frames))
+    session, calls = douyin_session(cfg, live=lambda: None)
+    session.run()
+    assert feeds.count() == 1 and calls == [("pick", "douyin-1"), ("check", True)]
+    args = feeds.args(1)
+    assert "--stdout" in args and "--output" not in args
+    assert "--stream-segmented-duration" not in args and "--twitch-api-header" not in args
+    assert args[-2:] == [f"httpstream://{dy.parse_page(page())['candidates'][0]['url']}", "best"]
+    assert f"Referer={dy.LIVE_URL}" in args
+    jobs = recorded(cfg)
+    assert [j["status"] for j in jobs] == ["ready"] * 3 and [j["part"] for j in jobs] == [1, 2, 3]
+    assert [f for j in jobs for f in j["frames"]] == frames  # every frame once, in order
+    assert [twrec.flv.timestamp(j["frames"][0]) for j in jobs] == [0, 4000, 8000]
+    assert all(j["quality"] == "origin 1080p 6.1 Mbps h264" and j["name"] == "7u" for j in jobs)
+    assert len({j["identifier"] for j in jobs}) == 1
+    assert session.ok and session.active == []
+
+
+def test_a_short_last_file_is_kept(make_cfg, feeds):
+    cfg = make_cfg('remux_mp4 = false\nsegment = "4s"')
+    frames = flv_frames(4.08)  # the stream ends 2 frames after the cut: a file of a few KiB
+    feeds.add(make_flv(frames))
+    session, _ = douyin_session(cfg, live=lambda: None)
+    session.run()
+    jobs = recorded(cfg)
+    assert len(jobs) == 2 and len(jobs[1]["frames"]) == 4  # 2 video, 2 audio
+    assert [f for j in jobs for f in j["frames"]] == frames
+
+
+def test_a_douyin_recording_connects_again_while_the_room_is_live(make_cfg, feeds):
+    cfg = make_cfg("remux_mp4 = false")
+    first, second = flv_frames(3), flv_frames(3, start=5000)
+    feeds.add(make_flv(first))
+    feeds.add(make_flv(second))
+    answers = iter([True, False])
+    session, calls = douyin_session(cfg, live=lambda: session.stream if next(answers) else None)
+    session.run()
+    assert feeds.count() == 2 and [c[0] for c in calls] == ["pick", "check", "pick", "check"]
+    jobs = recorded(cfg)
+    assert [j["frames"] for j in jobs] == [first, second] and [j["part"] for j in jobs] == [1, 2]
+    assert session.ok
+
+
+def test_a_douyin_room_that_sends_nothing_is_left_to_the_next_check(make_cfg, feeds, monkeypatch):
+    monkeypatch.setattr(twrec.recorder, "RECONNECT_PAUSE", 0)
+    cfg = make_cfg("remux_mp4 = false")
+    session, calls = douyin_session(cfg, live=lambda: session.stream)
+    session.run()
+    assert feeds.count() == twrec.recorder.RECONNECT_TRIES
+    assert not session.ok and recorded(cfg) == [] and session.active == []
+
+
+def test_stopping_a_douyin_recording_keeps_what_it_has(make_cfg, feeds):
+    cfg = make_cfg('remux_mp4 = false\nsegment = "4s"')
+    frames = flv_frames(6)
+    feeds.add(make_flv(frames), wait=True)
+    session, calls = douyin_session(cfg, live=lambda: pytest.fail("must not check after a stop"))
+    session.start()
+    deadline = time.monotonic() + 10
+    while not (feeds.sent(1) and session.finishers):  # streamlink sent everything, and the 1st file is done
+        assert time.monotonic() < deadline, "the feed did not get through"
+        time.sleep(0.01)
+    session.stop()
+    session.join(10)
+    assert not session.is_alive() and session.ok and session.active == []
+    jobs = recorded(cfg)
+    assert [j["status"] for j in jobs] == ["ready", "ready"]
+    assert [f for j in jobs for f in j["frames"]] == frames
 
 
 def test_flv_recordings_are_remuxed(make_cfg):
@@ -298,29 +423,3 @@ def test_flv_recordings_are_remuxed(make_cfg):
     assert twrec.jobs.needs_remux(cfg, {"file": "douyin-1-2026-01-01.flv", "status": "ready"})
     assert twrec.jobs.needs_remux(cfg, {"file": "foo-2026-01-01.ts", "status": "ready"})
     assert not twrec.jobs.needs_remux(cfg, {"file": "foo-2026-01-01.mp4", "status": "ready"})
-
-
-def test_segment_rollover_reads_the_room_again(make_cfg, segments):  # noqa: F811 (the fixture)
-    from types import SimpleNamespace
-    cfg = make_cfg('remux_mp4 = false\nsegment = "1s"')
-    stream = {**dy.parse_page(page()), "game": "", "created_at": ""}
-    calls = []
-
-    class FakeDouyin:
-        def check(self, logins, force=False):
-            calls.append(("check", force))
-            if len([c for c in calls if c[0] == "check"]) == 2:
-                session.stop()  # stop during the second rollover
-            return {login: stream for login in logins}
-
-        def pick(self, login, s):
-            calls.append(("pick", login))
-            return s["candidates"][sum(c[0] == "pick" for c in calls) - 1]  # origin, then uhd
-
-    w = SimpleNamespace(cfg=cfg, _rec_done=lambda s: None, twitch=SimpleNamespace(auth_token="t"), douyin=FakeDouyin())
-    session = twrec.recorder.Session(w, "douyin-1", stream)
-    session.run()
-    assert calls == [("pick", "douyin-1"), ("check", True), ("pick", "douyin-1"), ("check", True)]
-    assert len(segments) == 2 and session.ok
-    assert all(s.file.suffix == ".flv" and s.proc.args[-2].startswith("httpstream://https://") for s in segments)
-    assert segments[0].source != segments[1].source  # each segment picks its stream afresh

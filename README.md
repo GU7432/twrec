@@ -57,6 +57,7 @@ min_height = 0        # e.g. 1080: if the best stream is lower, read the room pa
 
 - Live checks read each room's page (`live.douyin.com/<room number>`), as streamlink's Douyin plugin does; no account or signed API calls are needed. A room whose stream has ended, but which Douyin still reports as live with a replay stream, counts as offline (as in biliup)
 - The page lists every quality with its real resolution and bitrate (origin, uhd, hd, sd, ld, md). Which ones it lists varies between requests, and names do not always match their resolution (`origin` was seen pointing to 720p), so `best` goes by resolution and bitrate, and a recording reads up to 3 pages before picking its stream. The picked stream is logged and kept in the job as `quality`. A stream better than what the streamer sends cannot be had
+- One recording is one connection to the stream. With `segment`, twrec cuts it into files at keyframes, without overlaps or gaps (see [Segmenting](#segmenting)). If the connection ends while the room is still live, twrec connects again right away instead of waiting for the next check
 - Douyin sends FLV: recordings are `.flv`, remuxed to mp4 like `.ts` files (H.264 + AAC; tested at 1080p30, keyframes every 2s, so [splitting for YouTube](#files-too-long-for-one-video) works the same)
 - Douyin may block requests from outside mainland China or after many requests; a room that cannot be read is logged and keeps its last state, and the other channels are not affected
 - Only room URLs work, not user pages or `v.douyin.com` short links
@@ -331,6 +332,8 @@ uv run twrec run --web 0.0.0.0:8787   # then open http://<this machine's LAN IP>
 `segment = "2h"` splits long streams into multiple files, so each part can start uploading as soon as it is done, disk usage stays lower, and a failed upload only needs to resend one part.
 When a segment is about to end, the **next segment's streamlink starts first**, and the old one keeps recording for `segment_overlap` more seconds (default 15).
 Adjacent parts therefore overlap by a few seconds and nothing is lost.
+
+Douyin rooms are segmented differently, as streamlink cannot cut their FLV stream: a recording is one connection, and twrec cuts what it receives into files itself, right before a video keyframe. Every frame goes into exactly one file, so the parts neither overlap nor miss anything, and `segment_overlap` does not apply. Each part starts with a keyframe and can be played and remuxed on its own; the length counts the video's own time, so timestamp jumps in the stream do not make parts shorter or longer.
 
 ## IA naming
 

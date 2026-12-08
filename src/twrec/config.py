@@ -24,7 +24,8 @@ output_dir = "recordings"    # where recordings are stored
 channels_file = "channels.txt"
 quality = "best"             # streamlink quality for Twitch, e.g. "best" / "1080p60,best" (Douyin: see [douyin])
 segment = ""                 # segment length, e.g. "2h", "90m"; empty = no segmenting
-segment_overlap = 15         # seconds consecutive segments overlap (next one starts early so nothing is lost)
+segment_overlap = 15         # seconds consecutive segments overlap (next one starts early so nothing is lost; Twitch
+                             # only: Douyin is cut at keyframes, without overlaps or gaps)
 reconnect_window = "30m"     # a recording starting within this long after the channel's previous one ended joins the
                              # same item and keeps its {date} (disconnects / restarts past midnight); 0 = off
 remux_mp4 = true             # losslessly remux finished recordings to mp4 with ffmpeg, uploaded or not (requires ffmpeg and ffprobe; if it fails, the .ts is kept and not uploaded, see `twrec resolve`)
