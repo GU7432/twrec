@@ -25,6 +25,7 @@ In another terminal:
 uv run twrec status           # channels / recording / upload progress / failed queue
 uv run twrec stop             # stop the running `twrec run` cleanly, see below
 uv run twrec ls | add | rm    # manage channels; a running `run` picks changes up on its next check
+uv run twrec fmt-channels [--write]  # rewrite channels.txt as twitch:<login> / douyin:<room>, see below
 uv run twrec check [channel…] # one-off live check
 uv run twrec upload [--retry] [--no-ia|--no-youtube]  # only process the upload queue (pairs with run --no-upload)
 uv run twrec set-upload [upload|ia|youtube] on|off <channel>…  # per-channel upload switches, see below
@@ -358,7 +359,8 @@ ia upload <streamer>-<YYYY-MM-DD> <file.mp4> \
 
 ## Other files
 
-- `channels.txt`: channel list, one per line (Twitch login or URL, or `douyin:<room number>` / Douyin room URL), optionally followed by the switches that are off (`no-upload`, `no-ia`, `no-youtube`); `#` starts a comment
+- `channels.txt`: channel list, one per line as `<platform>:<id>` (`twitch:<login>`, `douyin:<room number>`), optionally followed by the switches that are off (`no-upload`, `no-ia`, `no-youtube`); `#` starts a comment.
+  `twrec add` also takes URLs and bare Twitch logins and writes them in this format. Lines written before (a bare login is a Twitch channel, URLs) still work; `twrec fmt-channels` shows how it would rewrite them, `--write` rewrites them (the old file is kept as `channels.txt.bak`; the channels, their switches, file names and item names stay the same)
 - `recordings/<channel>/`: files being recorded are named `rec_*.ts` (`rec_*.flv` for Douyin) and renamed when finished; the adjacent `*.job.json` tracks upload state
 - `uploaded.jsonl`: upload log, one entry per file and target; `youtube_token.json`: YouTube authorization (private); `web_token`: web control token (private); `actions.jsonl`: web control activity log; `history.jsonl`: recording history; `twrec.log`: run log; `recordings/<channel>/streamlink.log`: streamlink output
 

@@ -17,6 +17,7 @@ from .config import (
     MASTER,
     SWITCHES,
     add_channels,
+    format_channels,
     off_token,
     parse_login,
     read_channel_opts,
@@ -62,8 +63,8 @@ def cmd_init(args) -> None:
         print(f"Created {cfg_path}; fill in your IA keys")
     ch = cfg_path.resolve().parent / "channels.txt"
     if not ch.exists():
-        ch.write_text("# One channel per line: a Twitch login or URL, or a Douyin room as douyin:<room number>\n"
-                      "# or https://live.douyin.com/<room number>\n", "utf-8")
+        ch.write_text("# One channel per line, as <platform>:<id>: twitch:<login> or douyin:<room number>\n"
+                      "# (`twrec add` also takes URLs and bare Twitch logins, and writes them this way)\n", "utf-8")
         print(f"Created {ch}")
 
 
@@ -87,6 +88,22 @@ def cmd_rm(args) -> None:
         return
     removed = remove_channels(cfg.channels_file, args.channels)
     print("Removed: " + (", ".join(removed) or "(none)") + " (recordings in progress are not interrupted)")
+
+
+def cmd_fmt_channels(args) -> None:
+    cfg = Config(Path(args.config))
+    changes = format_channels(cfg.channels_file, write=args.write)
+    if not changes:
+        print(f"{cfg.channels_file}: already in the <platform>:<id> format, nothing to change")
+        return
+    for n, before, after in changes:
+        print(f"{n:>4}  - {before}\n      + {after}")
+    if args.write:
+        print(f"\nRewrote {len(changes)} line(s) of {cfg.channels_file} (the old file is kept as "
+              f"{cfg.channels_file.name}.bak; a running watcher picks this up on its next check)")
+    else:
+        print(f"\n{len(changes)} line(s) would change; nothing written. Run again with --write to rewrite "
+              f"{cfg.channels_file.name} (the old file is kept as {cfg.channels_file.name}.bak)")
 
 
 SWITCH_LABELS = {MASTER: "upload", **TARGET_LABELS}
@@ -538,6 +555,10 @@ def main() -> None:
     d.add_argument("channels", nargs="+")
     d.set_defaults(fn=cmd_rm)
     sub.add_parser("ls", help="list channels").set_defaults(fn=cmd_ls)
+    fc = sub.add_parser("fmt-channels", help="rewrite channels.txt in the <platform>:<id> format "
+                        "(twitch:foo, douyin:123); shows the changes only, unless --write")
+    fc.add_argument("--write", action="store_true", help="rewrite the file (the old one is kept as channels.txt.bak)")
+    fc.set_defaults(fn=cmd_fmt_channels)
     f = sub.add_parser("files", help="list recordings on disk with their upload state")
     f.add_argument("channels", nargs="*")
     f.add_argument("--date", metavar="DATE", help="only this date (YYYY-MM-DD) or range (FROM..TO)")

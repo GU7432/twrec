@@ -25,6 +25,7 @@ uv run twrec run              # 前景監控，按 q 或 Ctrl+C 停止，見[停
 uv run twrec status           # 頻道/錄製中/上傳進度/失敗佇列
 uv run twrec stop             # 正常停止執行中的 `twrec run`，見下方
 uv run twrec ls | add | rm    # 管理頻道，執行中的 run 會在下次檢查時套用
+uv run twrec fmt-channels [--write]  # 把 channels.txt 改寫成 twitch:<登入名>／douyin:<房間號>，見下方
 uv run twrec check [頻道…]    # 單次檢查是否開播
 uv run twrec upload [--retry] [--no-ia|--no-youtube]  # 只上傳佇列中的檔案（搭配 run --no-upload）
 uv run twrec set-upload [upload|ia|youtube] on|off 頻道…  # 個別頻道的上傳開關，見下方
@@ -358,7 +359,8 @@ ia upload <直播主>-<YYYY-MM-DD> <檔案.mp4> \
 
 ## 其他檔案
 
-- `channels.txt`：頻道清單，一行一個（Twitch 登入名或網址，或 `douyin:<房間號>`／抖音直播間網址），後面可加上關閉的開關（`no-upload`、`no-ia`、`no-youtube`），`#` 之後是註解
+- `channels.txt`：頻道清單，一行一個，寫成 `<平台>:<id>`（`twitch:<登入名>`、`douyin:<房間號>`），後面可加上關閉的開關（`no-upload`、`no-ia`、`no-youtube`），`#` 之後是註解。
+  `twrec add` 也接受網址和不加前綴的 Twitch 登入名，寫入時會轉成這個格式。以前的寫法（不加前綴視為 Twitch、網址）仍然有效；`twrec fmt-channels` 會列出要怎麼改寫，加上 `--write` 才會真的改寫（舊檔留在 `channels.txt.bak`；頻道、開關、檔名與 item 名稱都不變）
 - `recordings/<頻道>/`：錄製中的檔案叫做 `rec_*.ts`（抖音為 `rec_*.flv`），錄完才改名；旁邊的 `*.job.json` 記錄上傳狀態
 - `uploaded.jsonl`：上傳紀錄，每個檔案的每個目標各一筆；`youtube_token.json`：YouTube 授權（請勿外流）；`web_token`：網頁操作權杖（請勿外流）；`actions.jsonl`：網頁操作紀錄；`history.jsonl`：錄製紀錄；`twrec.log`：執行紀錄；`recordings/<頻道>/streamlink.log`：streamlink 輸出
 

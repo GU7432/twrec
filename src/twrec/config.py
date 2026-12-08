@@ -41,7 +41,7 @@ keep_hours = 72              # hours to keep local files after their last upload
 auth_token = ""              # optional: auth-token cookie from your browser (sub/Turbo accounts skip ads)
 
 [douyin]
-# Douyin (抖音) rooms are listed in channels.txt as douyin:<room number> or https://live.douyin.com/<room number>
+# Douyin (抖音) rooms are listed in channels.txt as douyin:<room number> (a room URL works too)
 check_interval = 60          # how often to check each Douyin room (seconds; each room is one page request)
 quality = "best"             # "best" = the highest resolution, then bitrate; or Douyin's names in order of
                              # preference, e.g. "origin,uhd,hd" (names: origin uhd hd sd ld md)
@@ -277,17 +277,36 @@ class Config:
 # ───────────────────────── Channels ─────────────────────────
 
 LOGIN_RE = re.compile(r"(?:twitch\.tv/)?([A-Za-z0-9_]{1,25})/?$")
+TWITCH_LOGIN_RE = re.compile(r"[A-Za-z0-9_]{1,25}")
+# <platform>:<id>, the way channels.txt lists channels (a URL's scheme, https://, is not a platform)
+PLATFORM_RE = re.compile(r"^([A-Za-z][A-Za-z0-9]*):(?!//)(.*)$")
+TWITCH = "twitch"
 
 
 def parse_login(s: str) -> str | None:
     """A channel as written in channels.txt or given on the command line -> its key: the Twitch login
-    (lowercase), or douyin-<room number> for a Douyin room."""
+    (lowercase), or douyin-<room number> for a Douyin room.
+
+    Written as <platform>:<id> (twitch:foo, douyin:123, what channels.txt holds), or as a URL. A bare
+    login is a Twitch one, as channels.txt had it before there were several platforms."""
+    s = s.strip()
     if dy := douyin.parse_channel(s):
         return dy
     if "douyin.com" in s.lower():
         return None  # a Douyin URL that is not a room's: not a Twitch login either
-    m = LOGIN_RE.search(s.strip())
+    if m := PLATFORM_RE.match(s):
+        if m.group(1).lower() != TWITCH:
+            return None  # a platform twrec does not know: not a Twitch login either
+        return m.group(2).lower() if TWITCH_LOGIN_RE.fullmatch(m.group(2)) else None
+    m = LOGIN_RE.search(s)
     return m.group(1).lower() if m else None
+
+
+def channel_spec(login: str) -> str:
+    """A channel's key -> how channels.txt writes it: <platform>:<id>, e.g. twitch:foo or douyin:123."""
+    if douyin.is_douyin(login):
+        return f"douyin:{douyin.rid(login)}"
+    return f"{TWITCH}:{login}"
 
 
 # Per-line switches in channels.txt, each on its own: `<channel> no-upload` = master switch off (record
@@ -315,12 +334,7 @@ def parse_channel_line(line: str) -> tuple[str, frozenset[str]] | None:
 
 def read_channel_opts(path: Path) -> dict[str, frozenset[str]]:
     """{login: the switches that are off}, in file order."""
-    out: dict[str, frozenset[str]] = {}
-    if path.exists():
-        for line in path.read_text("utf-8").splitlines():
-            if (c := parse_channel_line(line)) and c[0] not in out:
-                out[c[0]] = c[1]
-    return out
+    return dict(_opts_of(path.read_text("utf-8"))) if path.exists() else {}
 
 
 def read_channels(path: Path) -> list[str]:
@@ -329,6 +343,17 @@ def read_channels(path: Path) -> list[str]:
 
 def _channels_lock(path: Path):
     return try_lock(path.with_name(".channels.lock"), block=True)
+
+
+def channel_line(login: str, off: set[str] | frozenset[str], line: str = "") -> str:
+    """The channels.txt line for a channel with these switches off, in the one format written:
+    '<platform>:<id> [other words] [no-<switch>...]  # comment'. Given the line it replaces, the user's
+    other words and the comment are kept; the channel and the switches are rewritten, in a fixed order."""
+    body, sep, comment = line.partition("#")
+    words = body.split()
+    tok = [channel_spec(login)] + [w for w in words[1:] if not parse_channel_line(f"x {w}")[1]]
+    tok += [off_token(n) for n in SWITCHES if n in off]
+    return " ".join(tok) + (f"  {sep}{comment}" if sep else "")
 
 
 def add_channels(path: Path, channels: list[str],
@@ -351,9 +376,7 @@ def add_channels(path: Path, channels: list[str],
             text = path.read_text("utf-8") if path.exists() else ""
             if text and not text.endswith("\n"):
                 text += "\n"
-            off_tokens = [off_token(n) for n in SWITCHES if n in off]
-            suffix = "".join(f" {t}" for t in off_tokens)
-            write_text_atomic(path, text + "".join(f"{l}{suffix}\n" for l in added))
+            write_text_atomic(path, text + "".join(f"{channel_line(l, off)}\n" for l in added))
         return added, already, invalid
     finally:
         unlock(lock)
@@ -399,15 +422,51 @@ def set_channel_upload(path: Path, logins: set[str], on: bool, switch: str | Non
             c = parse_channel_line(line)
             if c and c[0] in logins and (switch in c[1]) == on:
                 off = set(c[1]) - {switch} if on else set(c[1]) | {switch}
-                body, sep, comment = line.partition("#")
-                words = body.split()
-                # Keep the user's own words; only the switches are rewritten, in a fixed order
-                tok = [words[0]] + [w for w in words[1:] if not parse_channel_line(f"x {w}")[1]]
-                tok += [off_token(n) for n in SWITCHES if n in off]
-                line = " ".join(tok) + (f"  {sep}{comment}" if sep else "")
+                line = channel_line(c[0], off, line)
                 changed.append(c[0])
             lines.append(line)
         write_text_atomic(path, "\n".join(lines) + "\n")
         return changed
     finally:
         unlock(lock)
+
+
+def format_channels(path: Path, write: bool = False) -> list[tuple[int, str, str]]:
+    """Rewrite every channel line of channels.txt in the one format (see channel_line): twitch:foo for a
+    bare login or a Twitch URL, douyin:123 for a Douyin URL, switches lowercase in a fixed order.
+    Comments, blank lines and lines that are not channels are kept as they are.
+    Returns the lines that change, as (line number, before, after); with write, also writes them,
+    after copying the file to channels.txt.bak. The channels and their switches stay the same."""
+    if not path.exists():
+        return []
+    lock = _channels_lock(path)
+    try:
+        if not path.exists():
+            return []
+        text = path.read_text("utf-8")
+        lines, changes = [], []
+        for n, line in enumerate(text.splitlines(), 1):
+            if c := parse_channel_line(line):
+                new = channel_line(c[0], c[1], line.strip())
+                if new != line:
+                    changes.append((n, line, new))
+                    line = new
+            lines.append(line)
+        if write and changes:
+            new_text = "\n".join(lines) + "\n"
+            if _opts_of(new_text) != _opts_of(text):  # should not happen; never risk the channel list on it
+                raise RuntimeError(f"Formatting {path} would change its channels; nothing written")
+            write_text_atomic(path.with_name(path.name + ".bak"), text)
+            write_text_atomic(path, new_text)
+        return changes
+    finally:
+        unlock(lock)
+
+
+def _opts_of(text: str) -> list[tuple[str, frozenset[str]]]:
+    """The channels of a channels.txt text and their switches, in order, as read_channel_opts sees them."""
+    out: dict[str, frozenset[str]] = {}
+    for line in text.splitlines():
+        if (c := parse_channel_line(line)) and c[0] not in out:
+            out[c[0]] = c[1]
+    return list(out.items())

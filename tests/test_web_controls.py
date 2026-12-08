@@ -264,7 +264,7 @@ def test_channel_add_switch_remove_and_activity(make_cfg, start_web):
     assert r.status == 200 and r.json["ok"]
     assert r.json["added"] == ["alpha", "beta"]
     assert r.json["invalid"] == ["not a valid url!"]
-    assert "alpha no-youtube\nbeta no-youtube\n" in cfg.channels_file.read_text()
+    assert "twitch:alpha no-youtube\ntwitch:beta no-youtube\n" in cfg.channels_file.read_text()
 
     # Toggle switches independently
     r2 = c.request("POST", "/api/channels/switch", {"channel": "alpha", "switch": "youtube", "on": True})
