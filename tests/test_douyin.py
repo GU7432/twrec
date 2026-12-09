@@ -190,6 +190,14 @@ def test_pick_reads_more_pages_for_a_better_stream(pages):
     assert len(served) == 4  # better on the 2nd page, the same on the 3rd: done
 
 
+def test_pick_reads_every_page_even_if_two_say_the_same(pages):
+    served = pages(page(qualities=SD_ONLY), page())  # 720p on the 2nd page too, 1080p only on the 3rd
+    d = dy.Douyin(60, ["best"], 0)
+    best = d.pick("douyin-1", dy.parse_page(page(qualities=SD_ONLY)))
+    assert dy.describe(best) == "origin 1080p 6.1 Mbps h264"
+    assert len(served) == dy.PICK_PAGES - 1
+
+
 def test_pick_stops_once_min_height_is_met(pages):
     served = pages(page())
     d = dy.Douyin(60, ["best"], 1080)

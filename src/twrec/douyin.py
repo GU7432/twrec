@@ -38,7 +38,7 @@ HEADERS = {"User-Agent": USER_AGENT, "Referer": LIVE_URL}
 STATUS_LIVE = 2
 REPLAY_TAG = "rtm_expr_tag=reflow_room_info"
 REQUEST_GAP = 1.5  # seconds between two page requests, to stay clear of rate limits
-PICK_PAGES = 3     # at most this many pages are read to pick the stream of a recording
+PICK_PAGES = 3     # this many pages are read to pick the stream of a recording (fewer once min_height is met)
 # flv_pull_url names, best first: used only when the page has no resolution for its streams
 LEGACY_ORDER = ("full_hd1", "hd1", "sd2", "sd1")
 
@@ -266,7 +266,9 @@ class Douyin:
 
     def pick(self, login: str, stream: dict) -> dict:
         """The stream to record, from stream's candidates and a few more pages (which list different
-        qualities from one request to the next). Raises LookupError if none matches quality."""
+        qualities from one request to the next). All of them are read even if two say the same: a page
+        may list only 720p while the room has 1080p, and a recording keeps the stream it starts with.
+        Raises LookupError if none matches quality."""
         cands = list(stream.get("candidates") or [])
         best = choose(cands, self.quality)
         for _ in range(PICK_PAGES - 1):
@@ -282,8 +284,6 @@ class Douyin:
             new = choose(s["candidates"], self.quality)
             if new and (not best or rank(new) > rank(best)):
                 best = new
-            elif new and best and rank(new) == rank(best) and not self.min_height:
-                break  # the same twice: most likely all there is
         if not best:
             raise LookupError(f"no stream matches [douyin] quality {','.join(self.quality)!r} "
                               f"(there are: {', '.join(sorted({c['name'] for c in cands})) or 'none'})")
