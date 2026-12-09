@@ -59,7 +59,9 @@ def split(src, out, segment_ms: int, rotate) -> None:
     of video (0: never), rotate() is called at the next video keyframe: it returns the file to go on
     with, or None to keep writing to out. Only the time between video frames counts, so timestamp
     jumps (which live streams have) do not make files shorter or longer.
-    Whatever is not FLV, and a tag cut short at the end, is copied as it is."""
+    Whatever is not FLV is copied as it is. A tag whose data was cut short at the end (the connection
+    ended, or streamlink was stopped, mid-tag) is left out: half a frame cannot be decoded, and in an
+    mp4 it breaks tools that read every frame, e.g. ffmpeg when it joins files."""
     head = read_exact(src, HEADER_SIZE)
     out.write(head)
     if len(head) < HEADER_SIZE or head[:3] != b"FLV":
@@ -71,12 +73,13 @@ def split(src, out, segment_ms: int, rotate) -> None:
     while True:
         th = read_exact(src, TAG_HEADER_SIZE)
         if len(th) < TAG_HEADER_SIZE:
-            out.write(th)
             return
         size = int.from_bytes(th[1:4], "big")
         rest = read_exact(src, size + 4)
         tag = th + rest
-        if len(rest) < size + 4:
+        if len(rest) < size:
+            return
+        if len(rest) < size + 4:  # only the size at its end is missing: the tag itself is whole
             out.write(tag)
             return
         kind, data = th[0] & 0x1F, rest[:size]

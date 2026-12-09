@@ -95,11 +95,27 @@ def test_a_file_that_cannot_be_started_is_tried_again_later(monkeypatch):
     assert [f for p in pieces for f in frames_of(p)] == frames
 
 
-def test_what_is_not_flv_and_a_cut_off_tag_are_kept():
+def test_what_is_not_flv_is_kept():
     assert split(b"not an flv at all" * 1000, 4000) == [b"not an flv at all" * 1000]
     data = make_flv(flv_frames(10))
-    assert b"".join(split(data[:-7], 0)) == data[:-7]
     assert split(data[:5], 4000) == [data[:5]]
+
+
+def test_a_tag_cut_short_at_the_end_is_left_out():
+    frames = flv_frames(10)
+    data = make_flv(frames)
+    video, audio = frames[-2], frames[-1]  # the stream ends with a video tag, then an audio tag
+    up_to_video = len(data) - len(audio) - len(video)
+    up_to_audio = len(data) - len(audio)
+    for cut_at, kept in [(up_to_video + 5, up_to_video),          # in the last video tag's header
+                         (up_to_video + 11 + 100, up_to_video),   # in its data
+                         (up_to_audio + 11 + 2, up_to_audio)]:    # in the last audio tag's data
+        assert split(data[:cut_at], 0) == [data[:kept]]
+
+
+def test_a_tag_missing_only_its_size_field_is_kept():
+    data = make_flv(flv_frames(2))
+    assert split(data[:-2], 0) == [data[:-2]]
 
 
 def test_enhanced_rtmp_video():
