@@ -360,6 +360,12 @@ ia upload <streamer>-<YYYY-MM-DD> <file.mp4> \
   After upload, the MD5 IA lists for the file (metadata API) is compared with the local one: first check 10 minutes after upload, then every 30 minutes until IA lists it. On a mismatch the file is queued for upload again
 - **Local retention**: with `delete_after_upload = true` (top level of `config.toml`; older configs have it in `[ia]`, which still works), a local file is deleted only after every target has verified it and `keep_hours` (default 72) have passed since the last upload. Files awaiting verification/deletion are kept in `verify.json` and shown by `twrec status`
 
+## Item hook and timing
+
+Each file notes the wall-clock time its first data arrived (`media_start`, seconds since the epoch, to within 0.2 s), so it can be lined up with other things that happened during the stream, such as a chat log. A file's recording starts (`start`) a few seconds before that. Both are in its `*.job.json` and `history.jsonl` entry, together with when the stream went live (`stream_started_at`, Twitch only), its part number, and `changes`: when the title or category changed while it recorded (`t`, `title`, `game`; to within `check_interval`).
+
+`[hooks] item_done` is a command run once an item is complete: none of its files is still recording or waiting to be remuxed, and `reconnect_window` has passed since its channel last recorded. Its last argument is the path of the item's manifest, `manifests/<identifier>.json`: the item's files in order, each with its `history.jsonl` entry and where it is now (`path`, the mp4 once remuxed), plus `overlap`, how many seconds consecutive files overlap (Twitch: `segment_overlap`; Douyin: 0). It runs in the upload worker, so uploads wait for it; its output goes to `hooks.log`. If it fails it is tried again 10 and 20 minutes later; items waiting for it are kept in `hooks.json`. A file added to the item afterwards (e.g. a second stream the same day, with the default `identifier`) runs it again with every file.
+
 ## Other files
 
 - `channels.txt`: channel list, one per line as `<platform>:<id>` (`twitch:<login>`, `douyin:<room number>`), optionally followed by the switches that are off (`no-upload`, `no-ia`, `no-youtube`); `#` starts a comment.

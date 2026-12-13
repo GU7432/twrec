@@ -360,6 +360,12 @@ ia upload <直播主>-<YYYY-MM-DD> <檔案.mp4> \
   上傳完成後，再用 metadata API 比對 IA 上的 MD5 和本機是否一致：上傳後 10 分鐘第一次檢查，之後每 30 分鐘檢查一次，直到 IA 列出該檔案為止。不一致的話會重新排入上傳
 - **本機保留**：`delete_after_upload = true`（放在 `config.toml` 最上層；舊設定檔寫在 `[ia]` 裡也仍有效）時，本機檔案要等所有目標都驗證通過，而且距離最後一次上傳超過 `keep_hours`（預設 72 小時）才會刪除。等待驗證或刪除的檔案記錄在 `verify.json`，`twrec status` 看得到
 
+## 項目 hook 與時間標記
+
+每個檔案會記下第一筆資料寫入的真實時間（`media_start`，Unix 秒，誤差 0.2 秒內），方便和直播當下的其他東西（例如聊天室紀錄）對時。檔案的錄影開始時間（`start`）會比它早幾秒。兩者都寫在 `*.job.json` 與 `history.jsonl` 裡，另外還有開台時間（`stream_started_at`，只有 Twitch）、分段編號，以及 `changes`：錄影期間標題或分類的變化（`t`、`title`、`game`；誤差在 `check_interval` 內）。
+
+`[hooks] item_done` 是一個項目完成後執行的指令。「完成」指：沒有檔案還在錄影或等待轉 mp4，而且該頻道上次錄影後已經過了 `reconnect_window`。最後一個參數是項目清單 `manifests/<identifier>.json` 的路徑，內容是依序排列的各個檔案，每個都有它的 `history.jsonl` 紀錄和目前位置（`path`，轉檔後是 mp4），還有 `overlap`：相鄰檔案重疊幾秒（Twitch 是 `segment_overlap`，抖音是 0）。它在上傳 worker 裡執行，所以上傳會等它跑完；輸出寫到 `hooks.log`。失敗的話 10 分鐘和 20 分鐘後再試；等待中的項目記在 `hooks.json`。之後如果又有檔案加入同一個項目（例如預設 `identifier` 下同一天開第二次台），會帶著全部檔案再跑一次。
+
 ## 其他檔案
 
 - `channels.txt`：頻道清單，一行一個，寫成 `<平台>:<id>`（`twitch:<登入名>`、`douyin:<房間號>`），後面可加上關閉的開關（`no-upload`、`no-ia`、`no-youtube`），`#` 之後是註解。

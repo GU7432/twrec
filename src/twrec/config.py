@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import sys
 import tomllib
 from pathlib import Path
@@ -96,6 +97,13 @@ too_long = "split"           # a longer file: "split" = upload it as several vid
 [web]
 control = false              # true = allow making changes from the status page (requires login; token in web_token)
 public_view = true           # false = require login to view the status page too (when control = true)
+
+[hooks]
+# A command run once an item is complete: none of its files is still recording or waiting to be remuxed, and
+# reconnect_window has passed since its channel last recorded. It gets the path of the item's manifest
+# (manifests/<identifier>.json: its files in order, with when each one's first data arrived) as its last
+# argument, and runs in the upload worker, so uploads wait for it. If it fails it is tried twice more
+item_done = ""                # e.g. "python3 /home/me/audio_hook.py"; empty = none
 """
 DURATION_RE = re.compile(r"^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$")
 
@@ -225,6 +233,13 @@ class Config:
         self.web_public_view = bool(web.get("public_view", True))
         self.web_token_file = self.base / "web_token"
         self.actions_file = self.base / "actions.jsonl"
+        hk = d.get("hooks", {})
+        try:
+            self.item_done_hook = shlex.split(str(hk.get("item_done", "") or ""))
+        except ValueError as e:
+            sys.exit(f"Invalid [hooks] item_done in {self.path}: {e}")
+        self.hooks_file = self.base / "hooks.json"
+        self.manifests_dir = self.base / "manifests"
         # Upload targets switched on, in upload order (whatever the master switch says). One that is not set
         # up yet (no keys, not authorized) still counts: files wait for it instead of being deleted without it
         self.targets = [t for t, on in (("ia", self.ia_enabled), ("youtube", self.yt_enabled)) if on]

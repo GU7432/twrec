@@ -17,12 +17,13 @@ from pathlib import Path
 
 import requests
 
-from . import douyin, flv, youtube
+from . import douyin, flv, hooks, youtube
 from .config import TARGET_LABELS, Config, read_channel_opts
 from .jobs import finalize_job, job_identifier, list_jobs, lock_path, remux_only, reset_interrupted
 from .stopping import Keys, describe_leftover, leftover_processes
 from .upload import housekeeping, process_job, ready_targets
-from .util import STOP, RateTracker, Stopped, check_stop, hms, human, parse_time, running_children, stop_children, try_lock, unlock, write_json
+from .util import (STOP, RateTracker, Stopped, check_stop, fsize, hms, human, parse_time, running_children,
+                   stop_children, try_lock, unlock, write_json)
 from .web import announce_web_server, make_web_server, parse_listen
 
 log = logging.getLogger("twrec")
@@ -112,6 +113,7 @@ def streamlink_bin() -> str:
 _items_lock = threading.Lock()
 RECONNECT_PAUSE = 5  # seconds between attempts that recorded nothing
 RECONNECT_TRIES = 3  # a Douyin room whose stream cannot be recorded this many times in a row is left to the next check
+START_POLL = 0.2  # how often a new file is checked for its first data (media_start)
 
 
 def update_items(cfg: Config, fn=None) -> dict:
@@ -143,6 +145,10 @@ class Segment:
         self.log = None
         self.stopped = False
         self._stop_lock = threading.Lock()
+        self.media_start: float | None = None  # when its first data was written (see _find_start)
+        self._start_thread: threading.Thread | None = None
+        self._start_done = threading.Event()
+        self.changes: list[dict] = []  # title/category changes while it recorded (Session._note_changes)
         self.lock = try_lock(lock_path(self.job_path))
         try:
             self._start(now, stream, token, duration, item)
@@ -175,6 +181,7 @@ class Segment:
             "stream_id": stream["id"],
             "stream_title": stream["title"],
             "game": stream.get("game", ""),
+            "stream_started_at": stream.get("created_at") or "",
             "file": self.file.name,
             "recorded_at": now.isoformat(),
             "attempts": 0,
@@ -206,6 +213,28 @@ class Segment:
                                      stderr=subprocess.STDOUT, start_new_session=True,
                                      pass_fds=(self.lock,))
         self.started = time.time()
+        self._watch_start()
+
+    def _watch_start(self) -> None:
+        self._start_thread = threading.Thread(target=self._find_start, daemon=True, name=f"start-{self.login}")
+        self._start_thread.start()
+
+    def _find_start(self) -> None:
+        """Note when the file gets its first data: the wall-clock time of (about) its first frame, to line it
+        up with other things that happened during the stream, such as the chat. streamlink only creates the
+        file once it has data; the time it was started (self.started) is a few seconds earlier."""
+        while True:
+            done = self._start_done.wait(START_POLL)
+            if fsize(self.file) > 0:
+                self.media_start = time.time()
+                self.job["media_start"] = self.media_start
+                try:
+                    write_json(self.job_path, self.job)
+                except OSError as e:  # e.g. the disk is full: it is still saved when the file is finalized
+                    log.warning("[%s] Failed to write %s: %s", self.login, self.job_path.name, e)
+                return
+            if done:
+                return
 
     def running(self) -> bool:
         return self.proc.poll() is None
@@ -226,6 +255,11 @@ class Segment:
 
     def _finalize(self) -> bool:
         try:
+            if self._start_thread:
+                self._start_done.set()
+                self._start_thread.join()
+            if self.changes:
+                self.job["changes"] = self.changes
             size = self.file.stat().st_size if self.file.exists() else 0
             if size < self.min_size:
                 log.warning("[%s] Segment ended but file is too small (%s), discarding; see %s", self.login,
@@ -237,10 +271,14 @@ class Segment:
             finalize_job(self.cfg, self.job_path, self.job)
             append_history(self.cfg, {
                 "end": time.time(), "start": self.started, "duration": time.time() - self.started,
+                "media_start": self.job.get("media_start"),
                 "login": self.login, "name": self.job.get("name"),
                 "title": self.job.get("stream_title"), "game": self.job.get("game"),
-                "stream_id": self.job.get("stream_id"), "size": size,
-                "file": self.job["file"], "identifier": self.job["identifier"]})
+                "stream_id": self.job.get("stream_id"),
+                "stream_started_at": self.job.get("stream_started_at") or None,
+                "changes": self.changes, "size": size, "file": self.job["file"],
+                "identifier": self.job["identifier"], "part": self.job.get("part")})
+            hooks.queue_item(self.cfg, self.job)
             log.info("[%s] File done: %s (%s, %s) -> item %s", self.login, self.job["file"],
                      human(size), hms(time.time() - self.started), self.job["identifier"])
             return True
@@ -267,6 +305,7 @@ class Piece(Segment):
     def _launch(self, now: datetime, token: str | None, duration: int) -> None:
         self.out = open(self.file, "wb")
         self.started = time.time()
+        self._watch_start()
 
     @property
     def proc(self) -> subprocess.Popen:
@@ -389,6 +428,7 @@ class Session(threading.Thread):
         self.ok = False
         self.started = time.time()
         self.item: dict | None = None  # {identifier, date} shared by every file of this session
+        self._seen = (stream.get("title", ""), stream.get("game", ""))  # for _note_changes
         prev = update_items(self.cfg).get(login)
         if prev and self.cfg.reconnect_window and time.time() - prev.get("last", 0) <= self.cfg.reconnect_window:
             self.item = {"identifier": prev["identifier"], "date": prev["date"]}
@@ -476,9 +516,24 @@ class Session(threading.Thread):
         touched = time.time()
         while running() and not self.stop_ev.is_set():
             (pause or self.stop_ev.wait)(1)
+            self._note_changes()
             if time.time() - touched >= 60:  # so a crash mid-recording still counts as recent
                 self._touch()
                 touched = time.time()
+
+    def _note_changes(self) -> None:
+        """Note in each file being recorded when the stream's title or category changed, as the watcher
+        last saw them (so to within check_interval)."""
+        s = self._fresh(self.stream)
+        now = (s.get("title", ""), s.get("game", ""))
+        if now == self._seen:
+            return
+        self._seen = now
+        change = {"t": time.time(), "title": now[0], "game": now[1]}
+        log.info("[%s] Now: %s%s", self.login, now[0], f" ({now[1]})" if now[1] else "")
+        for seg in list(self.active):
+            if seg.running():
+                seg.changes.append(change)
 
     def _run_douyin(self) -> None:
         """One streamlink connection, cut into files as it goes (DouyinFeed). If the connection ends while
@@ -786,6 +841,15 @@ class Watcher:
             self.activity = None
             if self.upload and not self.stop_ev.is_set():
                 housekeeping(self.cfg)
+            if self.cfg.item_done_hook and not self.stop_ev.is_set():
+                with self.lock:
+                    busy = {r.item["identifier"] for r in self.recs.values() if r.item}
+                try:
+                    did |= hooks.run_due(self.cfg, busy)
+                except Stopped:
+                    raise
+                except Exception:
+                    log.exception("Error while running the item_done hook")
             if not did:
                 self.stop_ev.wait(20)
 
@@ -881,7 +945,7 @@ class Watcher:
                 if cfg.yt_too_long == "split" and shutil.which("ffmpeg") and not youtube.ffmpeg_can_split():
                     log.warning("ffmpeg %s is too old to upload files too long for YouTube in parts (needs 5.0 or "
                                 "later): they will wait until it is updated", youtube.ffmpeg_version())
-            if self.upload or cfg.remux_mp4:
+            if self.upload or cfg.remux_mp4 or cfg.item_done_hook:
                 self.worker_thread = threading.Thread(target=self.worker, daemon=True, name="worker")
                 self.worker_thread.start()
             self.keys = Keys(self._on_signal)

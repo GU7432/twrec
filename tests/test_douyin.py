@@ -371,6 +371,8 @@ def test_a_douyin_recording_is_one_connection_cut_at_keyframes(make_cfg, feeds):
     assert [twrec.flv.timestamp(j["frames"][0]) for j in jobs] == [0, 4000, 8000]
     assert all(j["quality"] == "origin 1080p 6.1 Mbps h264" and j["name"] == "7u" for j in jobs)
     assert len({j["identifier"] for j in jobs}) == 1
+    starts = [j["media_start"] for j in jobs]
+    assert starts == sorted(starts)  # each file notes when its first data arrived
     assert session.ok and session.active == []
 
 

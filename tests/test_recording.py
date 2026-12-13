@@ -388,3 +388,26 @@ def test_channel_that_cannot_be_started_does_not_block_others(make_cfg, monkeypa
     broken.clear()
     watcher.check()  # tried again
     assert set(watcher.recs) == {"good", "bad"}
+
+
+def test_file_notes_when_its_first_data_arrived_and_what_changed(make_cfg, make_session, segments):
+    cfg = make_cfg()
+    session, done = make_session(cfg)
+    seg = session._new_segment(STREAM)
+    deadline = time.monotonic() + 5
+    while seg.media_start is None:
+        assert time.monotonic() < deadline, "media_start was not noted"
+        time.sleep(0.02)
+    assert seg.started <= seg.media_start <= time.time()
+    assert load(seg.job_path)["media_start"] == seg.media_start
+    session.w.live = {"foo": {**STREAM, "title": "Chess now", "game": "Chess"}}
+    session._note_changes()
+    session._note_changes()  # nothing new
+    seg.stop()
+    assert session._finish(seg)
+    [h] = twrec.util.read_jsonl(cfg.history_file)
+    assert h["media_start"] == seg.media_start
+    assert h["stream_started_at"] == STREAM["created_at"]
+    assert h["part"] == 1
+    assert [(c["title"], c["game"]) for c in h["changes"]] == [("Chess now", "Chess")]
+    assert load(seg.job_path)["changes"] == h["changes"]
